@@ -400,6 +400,10 @@ kbd{font-family:var(--mono);font-size:11px;border:1px solid var(--line);border-b
         <span class="dd nrc"><input class="in" id="nRays" type="number" min="3" max="100" step="1" value="7" style="height:24px;width:58px" title="Nombre de rayons par champ : un entier de 3 à 100 (Entrée pour valider, flèches ou molette pour ajuster), ou ▾ pour une valeur courante"><button class="bt" data-menu="nRaysMenu" title="Valeurs courantes" aria-label="Valeurs courantes du nombre de rayons">▾</button>
           <div class="menu" id="nRaysMenu" style="min-width:110px"><button data-nr="3">3 rayons</button><button data-nr="5">5 rayons</button><button data-nr="7">7 rayons</button><button data-nr="11">11 rayons</button><button data-nr="15">15 rayons</button><button data-nr="21">21 rayons</button><button data-nr="31">31 rayons</button><button data-nr="51">51 rayons</button></div></span>
         <select class="in" id="ray3" style="height:24px;display:none" title="Motif des rayons dans la vue 3D : éventails X et Y (croix, « XY fan » de Zemax), éventail Y seul, anneau au bord de la pupille ou grille remplissant la pupille"></select>
+        <span class="hint" style="margin-left:6px" title="Surfaces affichées dans le layout (2D et 3D), comme « First / Last Surface » de Zemax : utile quand l'image est très loin de l'optique (dôme, projection). Avant l'image, les rayons sont prolongés après la dernière surface affichée.">Surfaces</span>
+        <input class="in" id="lrA" type="number" min="1" step="1" style="height:24px;width:46px" title="Première surface affichée">
+        <span class="hint">à</span>
+        <input class="in" id="lrB" type="number" min="1" step="1" style="height:24px;width:46px" title="Dernière surface affichée (vide = image)">
         <button class="bt" data-act="fit" title="Ajuster la vue (double-clic)">Ajuster</button>
         <span class="grow"></span>
         <span class="hint">molette : zoom · glisser : déplacer · clic : sélectionner</span>
