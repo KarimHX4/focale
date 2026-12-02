@@ -1350,6 +1350,24 @@ const OE = (() => {
    * src : { w, h, ch: [R, G, B] Float32Array 0..1 } ; opt : { size, fm (demi-champ objet), np (grille de PSF) }
    * Distorsion par les rayons principaux, PSF (diffraction ou géométrique) variable dans le champ par canal, vignetage.
    */
+  /** Coordonnées le long d'une surface image courbe de révolution : (x, y) → (x, y)·s(ρ)/ρ, s = longueur d'arc méridienne depuis le sommet
+   *  (sphère : s = asin(|c|ρ)/|c|). J(x, y, dx, dy) transporte un petit écart (dx, dy) du plan tangent vers ces coordonnées
+   *  (facteur radial ds/dρ, tangentiel s/ρ). null si la surface image est plane, torique ou de forme libre. */
+  function arcMap(M) {
+    const sf = M.ctxs[M.pw].s[M.N], c = sf.c || 0; if (!c || sf.tor || sf.ff) return null;
+    let Sf, Df;
+    if (!sf.k && !ASPK.some(a => sf[a])) { const a = Math.abs(c); Sf = r => Math.asin(Math.min(1, a * r)) / a; Df = r => 1 / Math.sqrt(Math.max(1e-12, 1 - a * a * r * r)); }
+    else {
+      const n = 4096, rm = Math.max(M.S[M.N].sd || 0, 1 / Math.abs(c)) * 1.2, dr = rm / n, T = new Float64Array(n + 1); let last = n;
+      for (let i = 1; i <= n; i++) { const g = sGrad(sf, (i - 0.5) * dr, 0)[0]; if (!isFinite(g)) { last = i - 1; break; } T[i] = T[i - 1] + Math.sqrt(1 + g * g) * dr; }
+      Sf = r => { const u = Math.min(last, r / dr), i = Math.min(last - 1, Math.floor(u)); return i < 0 ? r : T[i] + (T[i + 1] - T[i]) * (u - i); };
+      Df = r => { const g = sGrad(sf, r, 0)[0]; return isFinite(g) ? Math.sqrt(1 + g * g) : 1e6; };
+    }
+    const A = (x, y) => { const r = Math.hypot(x, y); if (r < 1e-12) return [x, y]; const k = Sf(r) / r; return [x * k, y * k]; };
+    const J = (x, y, dx, dy) => { const r = Math.hypot(x, y); if (r < 1e-12) return [dx, dy]; const ex = x / r, ey = y / r, a = dx * ex + dy * ey, b = -dx * ey + dy * ex, fr = Df(r), ft = Sf(r) / r; return [a * fr * ex - b * ft * ey, a * fr * ey + b * ft * ex]; };
+    return { A, J };
+  }
+  /** opt.arc : image calculée le long de la surface image courbe (longueur d'arc, cf. arcMap) au lieu de sa projection sur le plan tangent */
   function imageSim(M, src, opt = {}) {
     let S = opt.size || 256; const fm = opt.fm || M.par.fmax, NP = opt.np || 5, GM = 17;
     const order = M.wls.map((l, i) => [l, i]).sort((a, b) => a[0] - b[0]).map(a => a[1]);
@@ -1357,12 +1375,12 @@ const OE = (() => {
     // objet à l'infini : un point de la scène en haut (+v) est vu sous un angle de champ négatif (rayons descendants)
     const uniq = [...new Set(chW)], sg = M.objInf ? -1 : 1, fobj = (u, v) => ({ x: sg * u * fm, y: sg * v * fm });
     // 1. cartographie objet → image (rayons principaux)
-    const maps = {}; let H = 0;
+    const maps = {}; let H = 0; const AM = opt.arc ? arcMap(M) : null;
     for (const wi of uniq) {
       const m = new Float64Array(GM * GM * 2).fill(NaN);
       for (let i = 0; i < GM; i++) for (let j = 0; j < GM; j++) {
         const r = ray(M, wi, fobj(-1 + 2 * j / (GM - 1), -1 + 2 * i / (GM - 1)), 0, 0);
-        if (!r.vig) { m[(i * GM + j) * 2] = r.x; m[(i * GM + j) * 2 + 1] = r.y; H = Math.max(H, Math.abs(r.x), Math.abs(r.y)); }
+        if (!r.vig) { const [X, Y] = AM ? AM.A(r.x, r.y) : [r.x, r.y]; m[(i * GM + j) * 2] = X; m[(i * GM + j) * 2 + 1] = Y; H = Math.max(H, Math.abs(X), Math.abs(Y)); }
       }
       maps[wi] = m;
     }
@@ -1381,11 +1399,16 @@ const OE = (() => {
         if (wf.ok) {
           const T = Math.min(1, wf.n / tot);
           if (wf.rms > 1.5) {
-            const sp = spot(M, f, 41, wi); if (sp.chief && sp.pts.length) { const w = T / sp.pts.length; pts = sp.pts.map(q => [q.x - sp.chief[0], q.y - sp.chief[1], w]); }
+            const sp = spot(M, f, 41, wi); if (sp.chief && sp.pts.length) { const w = T / sp.pts.length, c0 = AM ? AM.A(sp.chief[0], sp.chief[1]) : sp.chief;
+              pts = sp.pts.map(q => { const a = AM ? AM.A(q.x, q.y) : [q.x, q.y]; return [a[0] - c0[0], a[1] - c0[1], w]; });
+              // rayons aberrants (p. ex. au-delà de l'horizon d'un dôme, qui frappent le côté opposé de la surface) : écartés
+              const dd = pts.map(q => Math.hypot(q[0], q[1])).sort((a, b) => a - b), med = dd[dd.length >> 1], lim = Math.max(20 * med, 0.05 * H);
+              const kept = pts.filter(q => Math.hypot(q[0], q[1]) <= lim); if (kept.length < pts.length && kept.length) { const w2 = T / kept.length; pts = kept.map(q => [q[0], q[1], w2]); } }
           } else {
             const ps = psf(M, f, wi, 32, 128, wf), P = ps.P, h = P >> 1; let sum = 0, mx = 0;
             for (const v of ps.I) { sum += v; if (v > mx) mx = v; }
-            for (let y = 0; y < P; y++) for (let x = 0; x < P; x++) { const v = ps.I[y * P + x]; if (v > mx * 1e-4) pts.push([(x - h) * ps.dx, (y - h) * ps.dx, v / sum * T]); }
+            const ch = AM ? ray(M, wi, f, 0, 0) : null, tr = ch && !ch.vig ? (dx, dy) => AM.J(ch.x, ch.y, dx, dy) : (dx, dy) => [dx, dy];
+            for (let y = 0; y < P; y++) for (let x = 0; x < P; x++) { const v = ps.I[y * P + x]; if (v > mx * 1e-4) { const d = tr((x - h) * ps.dx, (y - h) * ps.dx); pts.push([d[0], d[1], v / sum * T]); } }
           }
           // rayon à 99 % d'énergie
           const rr = pts.map(q => [Math.hypot(q[0], q[1]), q[2]]).sort((a, b) => a[0] - b[0]); let acc = 0; const et = rr.reduce((a, b) => a + b[1], 0);
@@ -1410,6 +1433,37 @@ const OE = (() => {
     const Sin = 2 * S, m2 = Math.max(src.w, src.h), out = [];
     const bil = (A, x, y) => { const x0 = Math.floor(x), y0 = Math.floor(y), fx = x - x0, fy = y - y0, W = src.w, Hh = src.h; const g = (xx, yy) => A[Math.min(Hh - 1, Math.max(0, yy)) * W + Math.min(W - 1, Math.max(0, xx))]; return g(x0, y0) * (1 - fx) * (1 - fy) + g(x0 + 1, y0) * fx * (1 - fy) + g(x0, y0 + 1) * (1 - fx) * fy + g(x0 + 1, y0 + 1) * fx * fy; };
     const geo = {};
+    // cellules de la grille de cartographie à ignorer : orientation inversée ou étalement anormal (repli de la correspondance objet → image,
+    // p. ex. rayons au-delà de 90° sur un dôme hémisphérique, qui frappent le côté opposé de la sphère image)
+    const cellOK = {};
+    for (const wi of uniq) {
+      const m = maps[wi], ok = new Uint8Array((GM - 1) * (GM - 1)), X = (i, j, c) => m[(i * GM + j) * 2 + c];
+      const cr = (i, j) => [(X(i, j + 1, 0) - X(i, j, 0)) * (X(i + 1, j, 1) - X(i, j, 1)) - (X(i, j + 1, 1) - X(i, j, 1)) * (X(i + 1, j, 0) - X(i, j, 0)),
+        (X(i + 1, j + 1, 0) - X(i + 1, j, 0)) * (X(i + 1, j + 1, 1) - X(i, j + 1, 1)) - (X(i + 1, j + 1, 1) - X(i + 1, j, 1)) * (X(i + 1, j + 1, 0) - X(i, j + 1, 0))];
+      const dg = (i, j) => Math.max(Math.hypot(X(i + 1, j + 1, 0) - X(i, j, 0), X(i + 1, j + 1, 1) - X(i, j, 1)), Math.hypot(X(i + 1, j, 0) - X(i, j + 1, 0), X(i + 1, j, 1) - X(i, j + 1, 1)));
+      const c0 = (GM - 1) >> 1, ref = Math.sign(cr(c0, c0)[0]) || 1;
+      const dmax = 3 * Math.max(dg(c0, c0), dg(c0 - 1, c0 - 1), dg(c0, c0 - 1), dg(c0 - 1, c0)) || Infinity;
+      for (let i = 0; i < GM - 1; i++) for (let j = 0; j < GM - 1; j++) { const [p, q] = cr(i, j); ok[i * (GM - 1) + j] = Math.sign(p) === ref && Math.sign(q) === ref && dg(i, j) <= dmax ? 1 : 0; }
+      cellOK[wi] = ok;
+      // cellules rejetées : subdivision NS × NS par rayons directs, on ne garde que les sous-cellules saines (bord du champ utile, horizon d'un dôme)
+      const bad = []; for (let q = 0; q < ok.length; q++) if (!ok[q]) bad.push(q);
+      const sub = new Map(), NS = 6; cellOK[wi].sub = sub; cellOK[wi].NS = NS;
+      if (bad.length <= 600) for (const q of bad) {
+        const i = Math.floor(q / (GM - 1)), j = q % (GM - 1), sm = new Float64Array((NS + 1) * (NS + 1) * 2).fill(NaN), so = new Uint8Array(NS * NS);
+        for (let b = 0; b <= NS; b++) for (let a = 0; a <= NS; a++) {
+          const u = -1 + 2 * (j + a / NS) / (GM - 1), v = -1 + 2 * (i + b / NS) / (GM - 1), rr = ray(M, wi, fobj(u, v), 0, 0);
+          if (!rr.vig && isFinite(rr.x)) { const [Xx, Yy] = AM ? AM.A(rr.x, rr.y) : [rr.x, rr.y]; sm[(b * (NS + 1) + a) * 2] = Xx; sm[(b * (NS + 1) + a) * 2 + 1] = Yy; }
+        }
+        const Y = (b, a, c) => sm[(b * (NS + 1) + a) * 2 + c]; let any = 0;
+        for (let b = 0; b < NS; b++) for (let a = 0; a < NS; a++) {
+          const p1 = (Y(b, a + 1, 0) - Y(b, a, 0)) * (Y(b + 1, a, 1) - Y(b, a, 1)) - (Y(b, a + 1, 1) - Y(b, a, 1)) * (Y(b + 1, a, 0) - Y(b, a, 0));
+          const p2 = (Y(b + 1, a + 1, 0) - Y(b + 1, a, 0)) * (Y(b + 1, a + 1, 1) - Y(b, a + 1, 1)) - (Y(b + 1, a + 1, 1) - Y(b + 1, a, 1)) * (Y(b + 1, a + 1, 0) - Y(b, a + 1, 0));
+          const d1 = Math.max(Math.hypot(Y(b + 1, a + 1, 0) - Y(b, a, 0), Y(b + 1, a + 1, 1) - Y(b, a, 1)), Math.hypot(Y(b + 1, a, 0) - Y(b, a + 1, 0), Y(b + 1, a, 1) - Y(b, a + 1, 1)));
+          if (Math.sign(p1) === ref && Math.sign(p2) === ref && d1 <= dmax / NS * 2) { so[b * NS + a] = 1; any = 1; }
+        }
+        if (any) sub.set(q, { m: sm, ok: so });
+      }
+    }
     for (const wi of uniq) {
       const m = maps[wi], val = [new Float32Array(S * S), new Float32Array(S * S), new Float32Array(S * S)], wgt = new Float32Array(S * S);
       for (let b = 0; b < Sin; b++) for (let a = 0; a < Sin; a++) {
@@ -1417,9 +1471,18 @@ const OE = (() => {
         const sx = u * m2 / 2 + src.w / 2 - 0.5, sy = -v * m2 / 2 + src.h / 2 - 0.5;
         if (sx < -0.5 || sy < -0.5 || sx > src.w - 0.5 || sy > src.h - 0.5) continue;
         const gu = (u + 1) / 2 * (GM - 1), gv = (v + 1) / 2 * (GM - 1), i0 = Math.min(GM - 2, Math.floor(gv)), j0 = Math.min(GM - 2, Math.floor(gu)), fu = gu - j0, fv = gv - i0;
-        const P = (i, j, c) => m[((i0 + i) * GM + j0 + j) * 2 + c];
-        const x = P(0, 0, 0) * (1 - fu) * (1 - fv) + P(0, 1, 0) * fu * (1 - fv) + P(1, 0, 0) * (1 - fu) * fv + P(1, 1, 0) * fu * fv;
-        const y = P(0, 0, 1) * (1 - fu) * (1 - fv) + P(0, 1, 1) * fu * (1 - fv) + P(1, 0, 1) * (1 - fu) * fv + P(1, 1, 1) * fu * fv;
+        let x, y;
+        if (cellOK[wi][i0 * (GM - 1) + j0]) {
+          const P = (i, j, c) => m[((i0 + i) * GM + j0 + j) * 2 + c];
+          x = P(0, 0, 0) * (1 - fu) * (1 - fv) + P(0, 1, 0) * fu * (1 - fv) + P(1, 0, 0) * (1 - fu) * fv + P(1, 1, 0) * fu * fv;
+          y = P(0, 0, 1) * (1 - fu) * (1 - fv) + P(0, 1, 1) * fu * (1 - fv) + P(1, 0, 1) * (1 - fu) * fv + P(1, 1, 1) * fu * fv;
+        } else { // cellule subdivisée
+          const CO = cellOK[wi], sc = CO.sub.get(i0 * (GM - 1) + j0); if (!sc) continue; const NS = CO.NS;
+          const su = Math.min(1, Math.max(0, fu)) * NS, sv = Math.min(1, Math.max(0, fv)) * NS, a0 = Math.min(NS - 1, Math.floor(su)), b0 = Math.min(NS - 1, Math.floor(sv)), ga = su - a0, gb = sv - b0;
+          if (!sc.ok[b0 * NS + a0]) continue; const Q = (b, a, c) => sc.m[((b0 + b) * (NS + 1) + a0 + a) * 2 + c];
+          x = Q(0, 0, 0) * (1 - ga) * (1 - gb) + Q(0, 1, 0) * ga * (1 - gb) + Q(1, 0, 0) * (1 - ga) * gb + Q(1, 1, 0) * ga * gb;
+          y = Q(0, 0, 1) * (1 - ga) * (1 - gb) + Q(0, 1, 1) * ga * (1 - gb) + Q(1, 0, 1) * (1 - ga) * gb + Q(1, 1, 1) * ga * gb;
+        }
         if (!isFinite(x) || !isFinite(y)) continue;
         const cc = (x + H) / pix - 0.5, rr = (H - y) / pix - 0.5, c0 = Math.floor(cc), r0 = Math.floor(rr), fc = cc - c0, fr = rr - r0;
         const vs = [0, 1, 2].map(c => chW[c] === wi ? bil(src.ch[c], sx, sy) : 0);
@@ -1434,23 +1497,99 @@ const OE = (() => {
     for (let c = 0; c < 3; c++) {
       const wi = chW[c], img = geo[wi][c], o = new Float32Array(S * S), Kw = kern[wi];
       const [, Ex, Ey] = ctr.find(q => q[0] === wi);
+      // nœud de PSF valable si au moins une cellule voisine de la cartographie est saine (sinon : rayon principal replié, PSF non représentative)
+      const nOK = new Uint8Array(NP * NP), st = (GM - 1) / (NP - 1), CO = cellOK[wi];
+      for (let ii = 0; ii < NP; ii++) for (let jj = 0; jj < NP; jj++) { const gi = ii * st, gj = jj * st;
+        for (const [a, b] of [[gi - 1, gj - 1], [gi - 1, gj], [gi, gj - 1], [gi, gj]]) if (a >= 0 && b >= 0 && a < GM - 1 && b < GM - 1 && CO[a * (GM - 1) + b]) nOK[ii * NP + jj] = 1; }
       for (let row = 0; row < S; row++) for (let col = 0; col < S; col++) {
         const x = -H + (col + 0.5) * pix, y = H - (row + 0.5) * pix;
         const u = Math.max(-1, Math.min(1, x / (Ex || 1))), v = Math.max(-1, Math.min(1, y / (Ey || 1)));
         const gu = (u + 1) / 2 * (NP - 1), gv = (v + 1) / 2 * (NP - 1), i0 = Math.min(NP - 2, Math.floor(gv)), j0 = Math.min(NP - 2, Math.floor(gu)), fu = gu - j0, fv = gv - i0;
-        let acc = 0;
+        let acc = 0, wsum = 0; // PSF absentes (champ sans rayon) exclues de l'interpolation, poids renormalisés
         const W4 = [[i0, j0, (1 - fu) * (1 - fv)], [i0, j0 + 1, fu * (1 - fv)], [i0 + 1, j0, (1 - fu) * fv], [i0 + 1, j0 + 1, fu * fv]];
         const p = row * S + col;
         for (const [ii, jj, ww] of W4) {
-          if (ww < 1e-6) continue; const kk = Kw[ii * NP + jj]; let a = 0;
+          if (ww < 1e-6) continue; const kk = Kw[ii * NP + jj]; if (!kk.w.length || !nOK[ii * NP + jj]) continue; wsum += ww; let a = 0;
           for (let q = 0; q < kk.w.length; q++) { const rr = row - kk.dr[q], cc = col - kk.dc[q]; if (rr >= 0 && rr < S && cc >= 0 && cc < S) a += img[p - kk.off[q]] * kk.w[q]; }
           acc += ww * a;
         }
-        o[p] = acc;
+        o[p] = wsum > 1e-6 ? acc / wsum : 0;
       }
       out.push(o);
     }
-    return { S, ch: out, pix, H, fm, K, chW, under };
+    return { S, ch: out, pix, H, fm, K, chW, under, arc: !!AM };
+  }
+
+  /** Vue 3D de l'image simulée posée sur la surface image (lancer de rayons depuis une caméra, intersection exacte conique + Newton pour les asphères).
+   *  r : résultat d'imageSim (ou { S, pix, H, ch }) ; cam : { mode: 'in' (œil au centre de courbure, regard vers le sommet) | 'out' (orbite extérieure),
+   *  yaw, pitch (°), fov (°, mode 'in'), dist (× taille, mode 'out'), upright } ; renvoie { data: Uint8ClampedArray RGBA W×H, R, rmax, eye }. */
+  function surfView(M, r, cam, W, H, o = {}) {
+    const sf = M.ctxs[M.pw].s[M.N], c = sf.c || 0, k1 = 1 + (sf.k || 0), asp = !!(sf.ff || sf.tor || ASPK.some(a => sf[a]));
+    const rmax = Math.min(M.S[M.N].sd > 0 ? M.S[M.N].sd : r.H, r.H * Math.SQRT2), chs = o.ch || r.ch, S = r.S;
+    const bg = o.bg || [16, 20, 28], up0 = cam.upright ? -1 : 1, D = Math.PI / 180;
+    const zEdge = sag(sf, rmax, 0); // flèche au bord de l'ouverture utile
+    let eye, fwd, upv, fov;
+    const rot = (v, ax, a) => { const [x, y, z] = v, [u, w, q] = ax, C = Math.cos(a), Sn = Math.sin(a), d = u * x + w * y + q * z; // Rodrigues
+      return [u * d * (1 - C) + x * C + (-q * y + w * z) * Sn, w * d * (1 - C) + y * C + (q * x - u * z) * Sn, q * d * (1 - C) + z * C + (-w * x + u * y) * Sn]; };
+    const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    const nrm = a => { const l = Math.hypot(...a) || 1; return a.map(v => v / l); };
+    if (cam.mode === 'out') {
+      fov = 40; const ze = isFinite(zEdge) ? zEdge : 0, rb = Math.hypot(rmax, ze / 2), hmin = Math.atan(Math.tan(fov * D / 2) * Math.min(1, W / H)); // la surface entière tient dans le cadre
+      const tgt = [0, 0, ze / 2], dist = (cam.dist || 1) * 1.1 * rb / Math.sin(hmin), a = (cam.yaw ?? 30) * D, b = (cam.pitch ?? 25) * D;
+      // par défaut la caméra est du côté de la lumière incidente (−z), décalée de l'axe
+      const dir = [Math.sin(a) * Math.cos(b), Math.sin(b), -Math.cos(a) * Math.cos(b)];
+      eye = tgt.map((v, i) => v + dist * dir[i]); fwd = nrm(tgt.map((v, i) => v - eye[i]));
+      upv = Math.abs(fwd[1]) > 0.999 ? [0, 0, 1] : [0, 1, 0];
+    } else {
+      // œil au centre de courbure (surface plane : sur l'axe, à 2 rmax devant), regard vers le sommet puis orienté par lacet / tangage
+      const zc = c ? 1 / c : -2 * rmax; eye = [0, 0, zc]; fwd = [0, 0, zc > 0 ? -1 : 1]; upv = [0, 1, 0];
+      const yv = (cam.yaw || 0) * D, pv = (cam.pitch || 0) * D;
+      fwd = rot(fwd, [0, 1, 0], yv); upv = rot(upv, [0, 1, 0], yv); const rt = nrm(cross(fwd, upv)); fwd = rot(fwd, rt, pv); upv = rot(upv, rt, pv);
+      fov = Math.max(10, Math.min(170, cam.fov || 90));
+    }
+    const right = nrm(cross(fwd, upv)), upn = nrm(cross(right, fwd)), th = Math.tan(fov * D / 2), asr = W / H;
+    const out = new Uint8ClampedArray(W * H * 4), sx = [0, 0, 0], AM = r.arc ? arcMap(M) : null;
+    const valid = (x, y, z) => x * x + y * y <= rmax * rmax * (1 + 1e-9) && (c === 0 || (c * z >= -1e-9 * Math.abs(z || 1) && k1 * c * z <= 1 + 1e-9));
+    const look = (x, y, sh) => { // échantillonnage bilinéaire de l'image simulée au point (x, y) de la surface
+      if (AM) [x, y] = AM.A(x, y); x *= up0; y *= up0; const cc = (x + r.H) / r.pix - 0.5, rr = (r.H - y) / r.pix - 0.5; if (cc < -0.5 || rr < -0.5 || cc > S - 0.5 || rr > S - 0.5) return false;
+      const c0 = Math.max(0, Math.min(S - 2, Math.floor(cc))), r0 = Math.max(0, Math.min(S - 2, Math.floor(rr))), fc = Math.max(0, Math.min(1, cc - c0)), fr = Math.max(0, Math.min(1, rr - r0)), q = r0 * S + c0;
+      for (let k = 0; k < 3; k++) { const a = chs[k]; sx[k] = sh * ((a[q] * (1 - fc) + a[q + 1] * fc) * (1 - fr) + (a[q + S] * (1 - fc) + a[q + S + 1] * fc) * fr); }
+      return true; };
+    for (let py = 0; py < H; py++) for (let px = 0; px < W; px++) {
+      const u = ((2 * (px + 0.5) / W) - 1) * th * asr, v = (1 - 2 * (py + 0.5) / H) * th;
+      const d = nrm([fwd[0] + u * right[0] + v * upn[0], fwd[1] + u * right[1] + v * upn[1], fwd[2] + u * right[2] + v * upn[2]]);
+      // intersection avec la conique de base : c ρ² − 2z + (1+k) c z² = 0 (plan z = 0 si c = 0)
+      const ts = [];
+      if (c === 0) { if (Math.abs(d[2]) > 1e-12) ts.push(-eye[2] / d[2]); }
+      else {
+        const A = c * (d[0] * d[0] + d[1] * d[1]) + k1 * c * d[2] * d[2], B = 2 * (c * (eye[0] * d[0] + eye[1] * d[1]) + k1 * c * eye[2] * d[2] - d[2]),
+          C = c * (eye[0] * eye[0] + eye[1] * eye[1]) + k1 * c * eye[2] * eye[2] - 2 * eye[2];
+        if (Math.abs(A) < 1e-14) { if (Math.abs(B) > 1e-14) ts.push(-C / B); }
+        else { const Dd = B * B - 4 * A * C; if (Dd >= 0) { const sq = Math.sqrt(Dd), q = -0.5 * (B + Math.sign(B || 1) * sq); ts.push(q / A, C / q); } }
+      }
+      ts.sort((a, b) => a - b);
+      let hit = null;
+      for (let t of ts) {
+        if (!(t > 1e-9)) continue;
+        if (asp) for (let it = 0; it < 12; it++) { // Newton sur f(t) = z(t) − sag(x(t), y(t))
+          const x = eye[0] + t * d[0], y = eye[1] + t * d[1], z = eye[2] + t * d[2], f = z - sag(sf, x, y), g = sGrad(sf, x, y), fp = d[2] - g[0] * d[0] - g[1] * d[1];
+          if (!isFinite(f) || Math.abs(fp) < 1e-12) { t = NaN; break; } const dt = f / fp; t -= dt; if (Math.abs(dt) < 1e-10) break; }
+        if (!(t > 1e-9)) continue;
+        const x = eye[0] + t * d[0], y = eye[1] + t * d[1], z = eye[2] + t * d[2];
+        if (valid(x, y, z)) { hit = [x, y, z]; break; }
+      }
+      const q = (py * W + px) * 4; let ok = false;
+      if (hit) {
+        let sh = 1;
+        if (cam.mode === 'out') { const g = sGrad(sf, hit[0], hit[1]), n = nrm([-g[0], -g[1], 1]), cs = n[0] * d[0] + n[1] * d[1] + n[2] * d[2]; sh = 0.35 + 0.65 * Math.abs(cs); if (cs < 0 === (c >= 0)) sh *= 0.8; }
+        ok = look(hit[0], hit[1], sh);
+        if (!ok) { for (let k = 0; k < 3; k++) sx[k] = 0.16 * sh; ok = true; } // surface hors de l'image simulée : gris
+      }
+      if (ok) { for (let k = 0; k < 3; k++) out[q + k] = Math.round(255 * Math.max(0, Math.min(1, sx[k]))); }
+      else { out[q] = bg[0]; out[q + 1] = bg[1]; out[q + 2] = bg[2]; }
+      out[q + 3] = 255;
+    }
+    return { data: out, R: c ? 1 / c : Infinity, rmax, eye, fov };
   }
 
   /* ---------------- Détecteur ---------------- */
@@ -2664,7 +2803,7 @@ const OE = (() => {
     return out;
   }
 
-  return { ghosts, MCT, mcOn, mcSync, mcSet, mcLoad, mcApply, mcCtl, mcAddOp, mcSummary, fieldSweep, throughFocus, mtfField, beamArea, relIllum, distGrid, tolTrialD, DEG, fiberInfo, binPSF, detMTF, extSource, binImage, imageSim, polPupil, polOut, POLSTATES, TOLT, TOLC, LT, quickFocus, wlSel, opValue, parseModel, fmtModel, glassNearest, glassPool, toModel, subTry, tolBase, tolDefaults, tolFreeze, tolItems, tolGen, tolApplicable, tolLabel, tolApply, tolWorse, tolSens, tolInverse, tolTrial, tolRebuild, tolValue, niceDown, rng, mtfAt, compensate, criterion, bestFocus, tolEval, focusStep, tolDraw, frames, toGlobal, mv, sGrad, fieldDir, catalog, glassN, glassRecord, glassProps, glassTau, sysTau, addGlasses, parseAGF, cats: () => [...CATS], dispN, glassInfo, glassKey, isMirror, isAir, curv, sag, prepare, ray, trace, spot, rayFan, opdFan,
+  return { surfView, arcMap, ghosts, MCT, mcOn, mcSync, mcSet, mcLoad, mcApply, mcCtl, mcAddOp, mcSummary, fieldSweep, throughFocus, mtfField, beamArea, relIllum, distGrid, tolTrialD, DEG, fiberInfo, binPSF, detMTF, extSource, binImage, imageSim, polPupil, polOut, POLSTATES, TOLT, TOLC, LT, quickFocus, wlSel, opValue, parseModel, fmtModel, glassNearest, glassPool, toModel, subTry, tolBase, tolDefaults, tolFreeze, tolItems, tolGen, tolApplicable, tolLabel, tolApply, tolWorse, tolSens, tolInverse, tolTrial, tolRebuild, tolValue, niceDown, rng, mtfAt, compensate, criterion, bestFocus, tolEval, focusStep, tolDraw, frames, toGlobal, mv, sGrad, fieldDir, catalog, glassN, glassRecord, glassProps, glassTau, sysTau, addGlasses, parseAGF, cats: () => [...CATS], dispN, glassInfo, glassKey, isMirror, isAir, curv, sag, prepare, ray, trace, spot, rayFan, opdFan,
     wavefront, zernFit, ZN37, psf, psfGrid, mtf, mtfGeo, pupilScale, otfAC, mtfOne, mtfDL, encircled, footprint, fieldCurves, seidel, chromShift, ZN, zernBasis,
     srcCoupling, smCoupling, sysTransmission, srcModelDesc, pupilCells, srcApod, sysApod, apodEdgeI, OPS, OPG, meritUpgrade, meritPupil, gaussLegendre, meritR, consViol, getVars, getVal, setVal, residuals, meritOf, optStep, pupilGrid, indices, paraxial,
     ASPK, FTYPES, vigMap, modelN, aimMode, setVignetting, convertFields, thermalScan, glassTherm, nAir, envN, envCtx, isSolid };

@@ -362,6 +362,24 @@ S 1.822175677212961 1.085816541265434 743972.448504\nS -21.29932312571177 0.1000
       near('PSF apodisée : MFD ×2 → pupille moins remplie → moins d\'énergie dans le rayon d\'Airy', ee(b) < ee(a) - 0.1 ? 1 : 0, 1, 0); }
     { const s3 = { ...M.sys, apod: { type: 'gauss', I: 0.2 } }; const z = IO.toZMX(s3).text, b = IO.parseZMX(z).sys; near('Zemax GFAC : aller-retour de l\'apodisation gaussienne', b && b.apod ? b.apod.I : 0, 0.2, 1e-6); }
   }
+  { // fisheye 180° sur dôme : simulation d'image sans repli de la cartographie, vue 3D depuis le centre du dôme
+    const M = OE.prepare(S['Fisheye de projection f-θ 180° (dôme 1,5 m)']()), W = 128, ch = [0, 1, 2].map(() => new Float32Array(W * W));
+    for (let i = 0; i < W; i++) for (let j = 0; j < W; j++) { const x = (j + 0.5) / W * 2 - 1, y = (i + 0.5) / W * 2 - 1; if (x * x + y * y < 1) for (const c of ch) c[i * W + j] = 1; }
+    const r = OE.imageSim(M, { w: W, h: W, ch, name: 'disque' }, { size: 128, fm: 12, maxS: 256 }); let holes = 0, n = 0;
+    for (let i = 0; i < r.S; i++) for (let j = 0; j < r.S; j++) { const x = (j + 0.5 - r.S / 2) * r.pix, y = (r.S / 2 - i - 0.5) * r.pix; if (Math.hypot(x, y) < 650) { n++; if (r.ch[1][i * r.S + j] < 0.5) holes++; } }
+    near('Simulation fisheye 180° : disque uniforme sans trou ni traînée (pixels sombres)', holes, 0, 0);
+    // image « rampe » en x : depuis le centre du dôme, le pixel à 45° sur la droite de l'écran voit x = −R sin 45° (regard vers +z, haut = +y)
+    const S2 = 64, H2 = 800, ramp = [0, 1, 2].map(() => new Float32Array(S2 * S2)); for (let i = 0; i < S2; i++) for (let j = 0; j < S2; j++) for (const c of ramp) c[i * S2 + j] = ((j + 0.5) * 2 * H2 / S2) / (2 * H2);
+    const Wv = 101, v = OE.surfView(M, { S: S2, pix: 2 * H2 / S2, H: H2, ch: ramp }, { mode: 'in', fov: 90 }, Wv, Wv), at = (px, py) => v.data[(py * Wv + px) * 4 + 1] / 255;
+    const tE = Math.tan(Math.PI / 4) * (2 * (Wv - 0.5) / Wv - 1), aE = Math.atan(tE), xE = -750 * Math.sin(aE);
+    near('Vue 3D : zénith au centre de l\'écran (rampe = 0,5)', at(50, 50), 0.5, 0.01);
+    near('Vue 3D : bord droit de l\'écran → x = −R sin θ', at(Wv - 1, 50), (xE + H2) / (2 * H2), 0.01);
+    const AM = OE.arcMap(M); near('Longueur d\'arc sur le dôme : ρ = R sin 45° → s = R π/4 (mm)', AM.A(750 * Math.SQRT1_2, 0)[0], 750 * Math.PI / 4, 1e-6);
+    { const ra = OE.imageSim(M, { w: W, h: W, ch, name: 'disque' }, { size: 128, fm: 12, maxS: 256, arc: true }); let h2 = 0, n2 = 0;
+      for (let i = 0; i < ra.S; i++) for (let j = 0; j < ra.S; j++) { const x = (j + 0.5 - ra.S / 2) * ra.pix, y = (ra.S / 2 - i - 0.5) * ra.pix; if (Math.hypot(x, y) < 1080) { n2++; if (ra.ch[1][i * ra.S + j] < 0.5) h2++; } }
+      near('Simulation le long du dôme : disque uniforme jusqu\'à 82° sans trou (pixels sombres)', h2, 0, 0); near('Simulation le long du dôme : drapeau arc', ra.arc ? 1 : 0, 1, 0); }
+    const o = OE.surfView(M, { S: S2, pix: 2 * H2 / S2, H: H2, ch: ramp }, { mode: 'out' }, 64, 48); near('Vue 3D extérieure : surface visible au centre', o.data[(24 * 64 + 32) * 4 + 3] === 255 && o.data[(24 * 64 + 32) * 4 + 1] !== 20 ? 1 : 0, 1, 0);
+  }
   console.log(fail ? `${fail} échec(s)` : 'Tous les tests passent'); process.exit(fail ? 1 : 0);
 })();
 
