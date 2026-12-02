@@ -181,6 +181,16 @@ const SAMPLES = (() => {
         S(Infinity, 4, 'N-BK7', { comment: 'Lentille convergente f = 100' }), S(-51.5, 10), S(Infinity, 100, '', { elem: 'ideal', fid: 100, tsolve: 'M', comment: 'Lentille idéale f=100 (contrôle de la collimation)' }),
         S(Infinity, 0, '', { comment: 'Plan focal' })],
     }),
+    'Fisheye de projection f-θ 180° (dôme 1,5 m)': () => base({
+      title: 'Fisheye de projection f-θ 180° — diapositive Ø24 mm sur dôme hémisphérique de 1,5 m', aperture: { type: 'NA', value: 0.1, obscuration: 0 }, fieldType: 'height', aimMode: 'chief',
+      fields: [{ y: 0, w: 1 }, { y: 4, w: 1 }, { y: 7, w: 1 }, { y: 9.5, w: 1 }, { y: 11, w: 1 }, { y: 12, w: 1 }],
+      surfaces: [S(Infinity, 25.582, '', { comment: 'Diapositive (carte) Ø24' }), S(47.4816, 2.0645, 'N-LAK9', { comment: 'L1 biconvexe' }), S(-97.8137, 0.2498),
+        S(15.2743, 5.9988, 'N-LAK9', { comment: 'L2 ménisque convergent' }), S(32.5668, 0.2674), S(10.3424, 2.3573, 'N-SF66', { comment: 'L3-L4 doublet collé' }),
+        S(5.7249, 1.8206, 'N-PK52A'), S(13.5179, 0.49), S(Infinity, 17.5767, '', { stop: true, comment: 'Diaphragme' }), S(79.2258, 20.0317, 'N-SF66', { comment: 'L5-L6 doublet collé' }),
+        S(-50.5899, 7.1395, 'N-LAK9'), S(370.5475, 9.7891), S(-31.4403, 1.4985, 'N-LASF44', { comment: 'L7 ménisque divergent' }), S(-242.8051, 17.9757),
+        S(-31.631, 2.5439, 'N-LASF44', { comment: 'L8 ménisque frontal' }), S(-94.1958, 726.4489, '', { comment: 'Dôme centré sur la pupille réelle' }),
+        S(-750, 0, '', { comment: 'Dôme Ø1500 (image)' })],
+    }),
   };
   /** catégories du menu Exemples (ordre d'affichage) */
   const CATS = [
@@ -190,6 +200,7 @@ const SAMPLES = (() => {
     ['Télescopes à miroirs', ['Miroir parabolique f/4 (Newton)', 'Newton replié (miroir plan à 45°)', 'Télescope Cassegrain F/7.5', 'Ritchey-Chrétien F/8', 'Chambre de Schmidt F/2']],
     ['Oculaires, microscopie, relais', ['Oculaire de Plössl f=25', 'Objectif de microscope 10× ON 0,25', 'Système fini 1:1 (relais)', 'Expanseur de faisceau Galilée ×4']],
     ['Composants spéciaux', ['Spectrographe à réseau 600 traits/mm', 'Polariseur + lame quart d\'onde']],
+    ['Projection', ['Fisheye de projection f-θ 180° (dôme 1,5 m)']],
   ];
   Object.defineProperty(L, '_cats', { value: CATS, enumerable: false });
   return L;

@@ -1304,7 +1304,9 @@ function paneHeader(pi) {
   if (p.type === 'imgsim') h += `<select data-p="src">${SIMSRC.map(([k, l]) => `<option value="${k}" ${(p.src || 'mire') === k ? 'selected' : ''}>${l}</option>`).join('')}${App.userImg ? `<option value="user" ${p.src === 'user' ? 'selected' : ''}>${esc(App.userImg.name)}</option>` : ''}</select><button class="bt" data-p="load" style="height:24px">Image</button>
     <select data-p="res">${[128, 192, 256, 384].map(r => `<option value="${r}" ${(p.res || 192) == r ? 'selected' : ''}>${r} px</option>`).join('')}</select>
     <label title="Demi-champ objet couvert par l'image (vide : champ max du système)">½ champ <input class="in" data-p="fov" style="width:52px;height:22px" value="${p.fov || ''}" placeholder="auto"></label>
-    <label><input type="checkbox" data-p="upright" ${p.upright ? 'checked' : ''}>redresser</label><button class="bt" data-p="run" style="height:24px">▶ Simuler</button>`;
+    <label><input type="checkbox" data-p="upright" ${p.upright ? 'checked' : ''}>redresser</label><button class="bt" data-p="run" style="height:24px">▶ Simuler</button>
+    ${M && M.ok && simCurved(M) > 0 && !(det().on && p.det !== false) ? `<label title="Surface image courbe : calculer l'image en coordonnées mesurées le long de la surface (longueur d'arc depuis le sommet) plutôt que projetée sur le plan tangent au sommet. Indispensable pour un dôme : le plan tangent écrase les bords."><input type="checkbox" data-p="arc" ${simArc(p, M) ? 'checked' : ''}>le long de la surface</label>` : ''}
+    <span class="seg sm"><button data-p="view2" class="${p.view === '3d' ? '' : 'on'}" title="Image dans le repère plan de la surface image">2D</button><button data-p="view3" class="${p.view === '3d' ? 'on' : ''}" title="Image posée sur la surface image (courbe), vue en 3D : glisser pour orienter, molette pour le champ de vision ou la distance, double-clic pour revenir à la vue initiale">3D</button></span>${p.view === '3d' ? `<select data-p="cam" title="Point de vue de la vue 3D"><option value="in" ${p.cam !== 'out' ? 'selected' : ''}>Depuis le centre de courbure</option><option value="out" ${p.cam === 'out' ? 'selected' : ''}>Vue extérieure</option></select>` : ''}`;
   if (p.type === 'glass') h += `<select data-p="cat"><option value="">Tous les catalogues</option>${OE.cats().map(k => `<option ${p.cat === k ? 'selected' : ''}>${k}</option>`).join('')}</select>`;
   if (p.type === 'psf' && det().on) h += `<label title="PSF intégrée sur les pixels du détecteur"><input type="checkbox" data-p="pix" ${p.pix ? 'checked' : ''}>pixels</label>`;
   if (p.type === 'psf') h += `<span class="seg sm"><button data-p="view2" class="${p.view === '3d' ? '' : 'on'}" title="Carte 2D">2D</button><button data-p="view3" class="${p.view === '3d' ? 'on' : ''}" title="Surface 3D (glisser pour tourner)">3D</button></span><label><input type="checkbox" data-p="log" ${p.log ? 'checked' : ''}>log</label><label class="zr" title="Zoom continu de ×0,5 à ×5 (ou molette sur la PSF)">zoom <input type="range" data-p="zoom" min="0.5" max="5" step="0.05" value="${psfZoom(p)}"><span class="zv">×${psfZoom(p).toFixed(2)}</span></label><button class="bt" data-p="zfit" style="height:24px" title="Ajuster : zoom ×1${p.view === '3d' ? ' et orientation 3D par défaut' : ''} (ou double-clic sur la PSF)">Ajuster</button>`;
@@ -1353,6 +1355,18 @@ function setupPaneEvents(el) {
     e.preventDefault(); const x0 = e.clientX, y0 = e.clientY, a0 = p.yaw ?? -35, b0 = p.pitch ?? 28;
     const mv = ev => { p._drag = true; p.yaw = a0 + (ev.clientX - x0) * 0.5; p.pitch = Math.max(5, Math.min(89, b0 + (ev.clientY - y0) * 0.4)); paneBody(pi); }, up = () => { window.removeEventListener('mousemove', mv); window.removeEventListener('mouseup', up); delete p._drag; paneBody(pi); save(); };
     window.addEventListener('mousemove', mv); window.addEventListener('mouseup', up); });
+  // simulation d'image en 3D : glisser = orienter (regard ou orbite), molette = champ de vision / distance, double-clic = vue initiale
+  const sim3 = e => { const pane = e.target.closest('.pane'); if (!pane || !e.target.closest('.pb canvas')) return null; const pi = +pane.dataset.i, p = App.panes[pi]; return p && p.type === 'imgsim' && p.view === '3d' ? [pi, p] : null; };
+  const sim3draw = pi => { cancelAnimationFrame(App._s3); App._s3 = requestAnimationFrame(() => paneBody(pi)); };
+  el.addEventListener('mousedown', e => { if (e.button !== 0) return; const q = sim3(e); if (!q) return; const [pi, p] = q; e.preventDefault();
+    const x0 = e.clientX, y0 = e.clientY, out = p.cam === 'out', a0 = p.cyaw ?? (out ? 30 : 0), b0 = p.cpitch ?? (out ? 25 : 0), cv = e.target.closest('canvas'); cv.style.cursor = 'grabbing';
+    const mv = ev => { p._drag = true; const k = out ? 0.5 : 0.25 * (p.cfov || 90) / 90; p.cyaw = a0 + (out ? 1 : -1) * (ev.clientX - x0) * k; p.cpitch = Math.max(-89, Math.min(89, b0 + (ev.clientY - y0) * k)); sim3draw(pi); };
+    const up = () => { cv.style.cursor = ''; window.removeEventListener('mousemove', mv); window.removeEventListener('mouseup', up); delete p._drag; paneBody(pi); save(); };
+    window.addEventListener('mousemove', mv); window.addEventListener('mouseup', up); });
+  el.addEventListener('wheel', e => { const q = sim3(e); if (!q) return; const [pi, p] = q; e.preventDefault(); const f = e.deltaY < 0 ? 1 / 1.1 : 1.1;
+    if (p.cam === 'out') p.cdist = Math.min(6, Math.max(0.25, (p.cdist || 1) * f)); else p.cfov = Math.min(170, Math.max(15, (p.cfov || 90) * f));
+    p._drag = true; sim3draw(pi); clearTimeout(App._s3w); App._s3w = setTimeout(() => { delete p._drag; paneBody(pi); save(); }, 250); }, { passive: false });
+  el.addEventListener('dblclick', e => { const q = sim3(e); if (!q) return; const [pi, p] = q; delete p.cyaw; delete p.cpitch; delete p.cfov; delete p.cdist; save(); paneBody(pi); });
   const zfit = pi => { const p = App.panes[pi]; p.zoom = 1; delete p.yaw; delete p.pitch; save(); renderPane(pi); };
   el.addEventListener('click', e => { const z = e.target.closest('[data-p="zfit"]'); if (z) { zfit(+z.closest('.pane').dataset.i); return; } });
   el.addEventListener('dblclick', e => { const pane = e.target.closest('.pane'); if (!pane || !e.target.closest('.pb canvas')) return; const pi = +pane.dataset.i; if (App.panes[pi] && App.panes[pi].type === 'psf') zfit(pi); });
@@ -1362,11 +1376,12 @@ function setupPaneEvents(el) {
     const t = e.target, k = t.dataset.p; if (!k || !t.closest('.pane')) return; const pi = +t.closest('.pane').dataset.i, p = App.panes[pi];
     if (k === 'zoom') { p.zoom = Math.min(5, Math.max(0.5, +t.value)); save(); paneBody(pi); return; }
     if (k === 'type') { App.panes[pi] = { type: t.value }; }
-    else if (['log', 'tilt', 'chief', 'fresnel', 'upright', 'pix', 'det', 'grid', 'gdl', 'diag', 'dgx'].includes(k)) p[k] = t.checked;
+    else if (['log', 'tilt', 'chief', 'fresnel', 'upright', 'pix', 'det', 'grid', 'gdl', 'diag', 'dgx', 'arc'].includes(k)) p[k] = t.checked;
     else if (k === 'tff' || k === 'tfh') { const v = parseFloat(String(t.value).replace(',', '.')); p[k] = isFinite(v) && v > 0 ? v : null; }
     else if (k === 'mff') p.mff = t.value;
     else if (k === 'coat') p.coat = +t.value;
     else if (['stype', 'phase', 'mt'].includes(k)) p[k] = t.value;
+    else if (k === 'cam') { p.cam = t.value; delete p.cyaw; delete p.cpitch; delete p.cfov; delete p.cdist; }
     else if (['sd', 'sna', 'sw', 'sh'].includes(k)) { const v = parseFloat(String(t.value).replace(',', '.')); p[k] = isFinite(v) && v >= 0 ? v : null; }
     else if (k === 'st' || k === 'src') p[k] = t.value;
     else if (k === 'fov') { const v = parseFloat(String(t.value).replace(',', '.')); p.fov = isFinite(v) && v > 0 ? v : null; }
@@ -1886,25 +1901,30 @@ function imgToSrc(cv, name) {
 }
 function loadUserImage(file) {
   const rd = new FileReader();
-  rd.onload = () => { const im = new Image(); im.onload = () => { const sc = 256 / Math.max(im.width, im.height), cv = document.createElement('canvas'); cv.width = Math.max(1, Math.round(im.width * sc)); cv.height = Math.max(1, Math.round(im.height * sc)); cv.getContext('2d').drawImage(im, 0, 0, cv.width, cv.height); App.userImg = imgToSrc(cv, file.name); if (App.simPane != null) { App.panes[App.simPane].src = 'user'; renderPane(App.simPane); } }; im.src = rd.result; };
+  rd.onload = () => { const im = new Image(); im.onload = () => { const sc = Math.min(1, 1024 / Math.max(im.width, im.height)), cv = document.createElement('canvas'); cv.width = Math.max(1, Math.round(im.width * sc)); cv.height = Math.max(1, Math.round(im.height * sc)); cv.getContext('2d').drawImage(im, 0, 0, cv.width, cv.height); App.userImg = imgToSrc(cv, file.name); if (App.simPane != null) { App.panes[App.simPane].src = 'user'; renderPane(App.simPane); } }; im.src = rd.result; };
   rd.readAsDataURL(file);
 }
 function simKey(p, M) {
   const src = makeSource(p.src || 'mire'), size = p.res || 192, fm = p.fov || (M.par.fmax > 1e-6 ? M.par.fmax : 1);
   const dd = det(), onDet = dd.on && p.det !== false, pixD = onDet ? dd.p * 1e-3 : 0;
-  const key = toJSON(App.sys) + '|' + [p.src, size, fm, pixD].join('|') + (p.src === 'user' && App.userImg ? App.userImg.name : '');
-  return { src, size, fm, dd, onDet, pixD, key };
+  const arc = !pixD && simArc(p, M);
+  const key = toJSON(App.sys) + '|' + [p.src, size, fm, pixD, arc].join('|') + (p.src === 'user' && App.userImg ? App.userImg.name : '');
+  return { src, size, fm, dd, onDet, pixD, arc, key };
 }
 /** calcule la simulation d'image immédiatement (rapports) */
-function simSync(p, M) { const k = simKey(p, M); if (!SIM.cache.has(k.key)) SIM.cache.set(k.key, OE.imageSim(M, k.src, { size: k.size, fm: k.fm, pix: k.pixD, maxS: Math.max(256, k.size * 2) })); }
+/** surface image courbe : image calculée le long de la surface (longueur d'arc) ? Par défaut oui si la surface est fortement courbée (|c|·demi-diamètre > 0,3) */
+function simCurved(M) { const s = M.S[M.N]; return isFinite(s.r) && s.r !== 0 && !s.type?.match?.(/TOR|XY|ZERN/) ? Math.abs((s.sd || M.par.imgH || 0) / s.r) : 0; }
+function simArc(p, M) { const q = simCurved(M); return q > 0 && (p.arc ?? q > 0.3); }
+function simSync(p, M) { const k = simKey(p, M); if (!SIM.cache.has(k.key)) SIM.cache.set(k.key, OE.imageSim(M, k.src, { size: k.size, fm: k.fm, pix: k.pixD, arc: k.arc, maxS: Math.max(256, k.size * 2) })); }
 function simPane(p, M, c, w, h) {
-  const { src, size, fm, dd, onDet, pixD, key } = simKey(p, M);
+  const { src, size, fm, dd, onDet, pixD, arc, key } = simKey(p, M);
   const half = w / 2, pad = 26, box = Math.min(half - 20, h - pad - 24);
   const drawSrc = () => { c.imageSmoothingEnabled = true; c.drawImage(src.cv, 10 + (half - 20 - box) / 2, pad, box * src.w / Math.max(src.w, src.h), box * src.h / Math.max(src.w, src.h)); text(c, `Objet — ½ champ ${fmt(fm, 4)}${M.objInf ? '°' : ' mm'}`, 10, 6, { b: true }); };
-  drawSrc();
+  if (p.view !== '3d') drawSrc(); // en 3D la vue occupe toute la largeur
   const res = SIM.cache.get(key); p._key = key;
   const drawRes = (r, stale) => {
     if (!r) { text(c, 'Image impossible (champ entièrement vignetté ?)', half + 10, pad, { col: '#dc2626' }); return; }
+    if (p.view === '3d') return draw3(r, stale);
     const S = r.S, off = document.createElement('canvas'); off.width = off.height = S; const oc = off.getContext('2d'), im = oc.createImageData(S, S);
     const W2 = onDet ? dd.nx * dd.p * 5e-4 : Infinity, H2 = onDet ? dd.ny * dd.p * 5e-4 : Infinity;
     if (onDet && dd.noise && !r.noisy) { // bruit de photons + lecture + quantification
@@ -1918,21 +1938,34 @@ function simPane(p, M, c, w, h) {
       const qq = p.upright ? S * S - 1 - q : q; for (let k = 0; k < 3; k++) im.data[qq * 4 + k] = outS ? 18 : Math.max(0, Math.min(255, Math.round(chs[k][q] * 255))); im.data[qq * 4 + 3] = 255;
     }
     oc.putImageData(im, 0, 0); c.imageSmoothingEnabled = S < box; c.globalAlpha = stale ? 0.45 : 1; c.drawImage(off, half + 10, pad, box, box); c.globalAlpha = 1;
-    text(c, `${onDet ? 'Image sur le détecteur' : 'Image simulée'}${p.upright ? ' (redressée)' : ''} — ${fx(2 * r.H, 3)} mm${onDet ? (r.under ? ` · affichage ${S} px (1 point ≈ ${fx(r.pix / pixD, 1)} pixels)` : ` · ${S}×${S} pixels de ${dd.p} µm`) : ''}`, half + 10, 6, { b: true });
+    text(c, `${onDet ? 'Image sur le détecteur' : r.arc ? 'Image le long de la surface' : 'Image simulée'}${p.upright ? ' (redressée)' : ''} — ${fx(2 * r.H, 3)} mm${r.arc ? ' d\'arc' : ''}${onDet ? (r.under ? ` · affichage ${S} px (1 point ≈ ${fx(r.pix / pixD, 1)} pixels)` : ` · ${S}×${S} pixels de ${dd.p} µm`) : ''}`, half + 10, 6, { b: true });
     if (onDet) { const sc = box / (2 * r.H), W2c = Math.min(W2, r.H), H2c = Math.min(H2, r.H); c.strokeStyle = '#ea580c'; c.setLineDash([5, 3]); c.lineWidth = 1.4; c.strokeRect(half + 10 + (r.H - W2c) * sc, pad + (r.H - H2c) * sc, 2 * W2c * sc, 2 * H2c * sc); c.setLineDash([]); }
     const sl = niceStep(2 * r.H, 4), L = sl / (2 * r.H) * box; c.strokeStyle = TH.fg; c.lineWidth = 2; c.beginPath(); c.moveTo(half + 10, pad + box + 10); c.lineTo(half + 10 + L, pad + box + 10); c.stroke();
     text(c, `${tl(sl, sl)} mm · PSF ${r.K}×${r.K} px · ${r.chW.length ? 'RVB = ' + [...new Set(r.chW)].length + ' λ' : ''}`, half + 16 + L, pad + box + 4, { col: TH.mut, size: 10.5 });
   };
+  // vue 3D : l'image simulée est posée sur la surface image (OE.surfView), vue depuis le centre de courbure ou de l'extérieur
+  const draw3 = (r, stale) => {
+    const x0 = 10, y0 = pad, bw = Math.max(40, w - x0 - 10), bh = Math.max(40, h - pad - 24), d = Math.min(2, window.devicePixelRatio || 1) * (p._drag ? 0.5 : 1);
+    const W = Math.max(16, Math.round(bw * d)), Hh = Math.max(16, Math.round(bh * d)), out = p.cam === 'out';
+    const hx = (TH.bg || '').match(/^#([0-9a-f]{6})$/i), bg = hx ? [0, 2, 4].map(i => parseInt(hx[1].slice(i, i + 2), 16)) : [16, 20, 28];
+    const chs = onDet && dd.noise && r.noisy ? r.noisy : r.ch;
+    let v; try { v = OE.surfView(M, r, { mode: out ? 'out' : 'in', yaw: p.cyaw ?? (out ? 30 : 0), pitch: p.cpitch ?? (out ? 25 : 0), fov: p.cfov || 90, dist: p.cdist || 1, upright: p.upright }, W, Hh, { ch: chs, bg }); } catch (e) { console.error(e); text(c, 'Vue 3D impossible : ' + e.message, x0, pad, { col: '#dc2626' }); return; }
+    const off = document.createElement('canvas'); off.width = W; off.height = Hh; off.getContext('2d').putImageData(new ImageData(v.data, W, Hh), 0, 0);
+    c.imageSmoothingEnabled = true; c.globalAlpha = stale ? 0.45 : 1; c.drawImage(off, x0, y0, bw, bh); c.globalAlpha = 1;
+    const Rt = isFinite(v.R) ? `R = ${fmt(v.R, 4)} mm` : 'surface plane';
+    text(c, `Image sur la surface image (3D) — ${out ? 'vue extérieure' : (isFinite(v.R) ? 'depuis le centre de courbure' : 'face à la surface')}${p.upright ? ' (redressée)' : ''}`, x0, 6, { b: true, maxW: bw });
+    text(c, `${Rt} · ouverture utile Ø${fmt(2 * v.rmax, 4)} mm${out ? '' : ` · champ de vision ${Math.round(v.fov)}°`} · glisser : orienter · molette : ${out ? 'distance' : 'champ'} · double-clic : vue initiale`, x0, pad + bh + 6, { col: TH.mut, size: 10.5, maxW: bw });
+  };
   if (SIM.cache.has(key) && !(SIM.force && SIM.forceKey === key)) { drawRes(res, false); return; }
   if (p._last) drawRes(p._last, true);
   text(c, 'Calcul…', half + 14, pad + box / 2, { col: TH.mut });
-  SIM.queue.set(key, { p, src, size, fm, pix: pixD });
+  SIM.queue.set(key, { p, src, size, fm, pix: pixD, arc });
   clearTimeout(SIM.timer); SIM.timer = setTimeout(simRun, SIM.force ? 10 : 450);
 }
 function simRun() {
   const it = SIM.queue.entries().next(); if (it.done) return;
   const [key, job] = it.value; SIM.queue.delete(key); SIM.force = false; SIM.forceKey = null;
-  let r = null; try { r = OE.imageSim(App.M, job.src, { size: job.size, fm: job.fm, pix: job.pix, maxS: Math.max(256, job.size * 2) }); } catch (e) { console.error(e); }
+  let r = null; try { r = OE.imageSim(App.M, job.src, { size: job.size, fm: job.fm, pix: job.pix, arc: job.arc, maxS: Math.max(256, job.size * 2) }); } catch (e) { console.error(e); }
   SIM.cache.set(key, r); job.p._last = r; while (SIM.cache.size > 8) SIM.cache.delete(SIM.cache.keys().next().value);
   $$('#panes .pane').forEach(d => { if (App.panes[+d.dataset.i] === job.p) renderPane(+d.dataset.i); });
   if (SIM.queue.size) SIM.timer = setTimeout(simRun, 20);

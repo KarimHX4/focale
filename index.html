@@ -420,7 +420,7 @@ kbd{font-family:var(--mono);font-size:11px;border:1px solid var(--line);border-b
 <div class="toast" id="toast"></div>
 <input type="file" id="fileIn" accept=".json,.zmx,.seq,.txt,.agf" style="display:none">
 <div class="drop" id="drop">Déposez un fichier .zmx, .seq, .json ou .agf</div>
-<script>const FOCALE_VERSION = 'f20625c2';</script>
+<script>const FOCALE_VERSION = '8e438a42';</script>
 <script id="js-engine">
 'use strict';
 /* =====================================================================
@@ -1774,6 +1774,24 @@ const OE = (() => {
    * src : { w, h, ch: [R, G, B] Float32Array 0..1 } ; opt : { size, fm (demi-champ objet), np (grille de PSF) }
    * Distorsion par les rayons principaux, PSF (diffraction ou géométrique) variable dans le champ par canal, vignetage.
    */
+  /** Coordonnées le long d'une surface image courbe de révolution : (x, y) → (x, y)·s(ρ)/ρ, s = longueur d'arc méridienne depuis le sommet
+   *  (sphère : s = asin(|c|ρ)/|c|). J(x, y, dx, dy) transporte un petit écart (dx, dy) du plan tangent vers ces coordonnées
+   *  (facteur radial ds/dρ, tangentiel s/ρ). null si la surface image est plane, torique ou de forme libre. */
+  function arcMap(M) {
+    const sf = M.ctxs[M.pw].s[M.N], c = sf.c || 0; if (!c || sf.tor || sf.ff) return null;
+    let Sf, Df;
+    if (!sf.k && !ASPK.some(a => sf[a])) { const a = Math.abs(c); Sf = r => Math.asin(Math.min(1, a * r)) / a; Df = r => 1 / Math.sqrt(Math.max(1e-12, 1 - a * a * r * r)); }
+    else {
+      const n = 4096, rm = Math.max(M.S[M.N].sd || 0, 1 / Math.abs(c)) * 1.2, dr = rm / n, T = new Float64Array(n + 1); let last = n;
+      for (let i = 1; i <= n; i++) { const g = sGrad(sf, (i - 0.5) * dr, 0)[0]; if (!isFinite(g)) { last = i - 1; break; } T[i] = T[i - 1] + Math.sqrt(1 + g * g) * dr; }
+      Sf = r => { const u = Math.min(last, r / dr), i = Math.min(last - 1, Math.floor(u)); return i < 0 ? r : T[i] + (T[i + 1] - T[i]) * (u - i); };
+      Df = r => { const g = sGrad(sf, r, 0)[0]; return isFinite(g) ? Math.sqrt(1 + g * g) : 1e6; };
+    }
+    const A = (x, y) => { const r = Math.hypot(x, y); if (r < 1e-12) return [x, y]; const k = Sf(r) / r; return [x * k, y * k]; };
+    const J = (x, y, dx, dy) => { const r = Math.hypot(x, y); if (r < 1e-12) return [dx, dy]; const ex = x / r, ey = y / r, a = dx * ex + dy * ey, b = -dx * ey + dy * ex, fr = Df(r), ft = Sf(r) / r; return [a * fr * ex - b * ft * ey, a * fr * ey + b * ft * ex]; };
+    return { A, J };
+  }
+  /** opt.arc : image calculée le long de la surface image courbe (longueur d'arc, cf. arcMap) au lieu de sa projection sur le plan tangent */
   function imageSim(M, src, opt = {}) {
     let S = opt.size || 256; const fm = opt.fm || M.par.fmax, NP = opt.np || 5, GM = 17;
     const order = M.wls.map((l, i) => [l, i]).sort((a, b) => a[0] - b[0]).map(a => a[1]);
@@ -1781,12 +1799,12 @@ const OE = (() => {
     // objet à l'infini : un point de la scène en haut (+v) est vu sous un angle de champ négatif (rayons descendants)
     const uniq = [...new Set(chW)], sg = M.objInf ? -1 : 1, fobj = (u, v) => ({ x: sg * u * fm, y: sg * v * fm });
     // 1. cartographie objet → image (rayons principaux)
-    const maps = {}; let H = 0;
+    const maps = {}; let H = 0; const AM = opt.arc ? arcMap(M) : null;
     for (const wi of uniq) {
       const m = new Float64Array(GM * GM * 2).fill(NaN);
       for (let i = 0; i < GM; i++) for (let j = 0; j < GM; j++) {
         const r = ray(M, wi, fobj(-1 + 2 * j / (GM - 1), -1 + 2 * i / (GM - 1)), 0, 0);
-        if (!r.vig) { m[(i * GM + j) * 2] = r.x; m[(i * GM + j) * 2 + 1] = r.y; H = Math.max(H, Math.abs(r.x), Math.abs(r.y)); }
+        if (!r.vig) { const [X, Y] = AM ? AM.A(r.x, r.y) : [r.x, r.y]; m[(i * GM + j) * 2] = X; m[(i * GM + j) * 2 + 1] = Y; H = Math.max(H, Math.abs(X), Math.abs(Y)); }
       }
       maps[wi] = m;
     }
@@ -1805,11 +1823,16 @@ const OE = (() => {
         if (wf.ok) {
           const T = Math.min(1, wf.n / tot);
           if (wf.rms > 1.5) {
-            const sp = spot(M, f, 41, wi); if (sp.chief && sp.pts.length) { const w = T / sp.pts.length; pts = sp.pts.map(q => [q.x - sp.chief[0], q.y - sp.chief[1], w]); }
+            const sp = spot(M, f, 41, wi); if (sp.chief && sp.pts.length) { const w = T / sp.pts.length, c0 = AM ? AM.A(sp.chief[0], sp.chief[1]) : sp.chief;
+              pts = sp.pts.map(q => { const a = AM ? AM.A(q.x, q.y) : [q.x, q.y]; return [a[0] - c0[0], a[1] - c0[1], w]; });
+              // rayons aberrants (p. ex. au-delà de l'horizon d'un dôme, qui frappent le côté opposé de la surface) : écartés
+              const dd = pts.map(q => Math.hypot(q[0], q[1])).sort((a, b) => a - b), med = dd[dd.length >> 1], lim = Math.max(20 * med, 0.05 * H);
+              const kept = pts.filter(q => Math.hypot(q[0], q[1]) <= lim); if (kept.length < pts.length && kept.length) { const w2 = T / kept.length; pts = kept.map(q => [q[0], q[1], w2]); } }
           } else {
             const ps = psf(M, f, wi, 32, 128, wf), P = ps.P, h = P >> 1; let sum = 0, mx = 0;
             for (const v of ps.I) { sum += v; if (v > mx) mx = v; }
-            for (let y = 0; y < P; y++) for (let x = 0; x < P; x++) { const v = ps.I[y * P + x]; if (v > mx * 1e-4) pts.push([(x - h) * ps.dx, (y - h) * ps.dx, v / sum * T]); }
+            const ch = AM ? ray(M, wi, f, 0, 0) : null, tr = ch && !ch.vig ? (dx, dy) => AM.J(ch.x, ch.y, dx, dy) : (dx, dy) => [dx, dy];
+            for (let y = 0; y < P; y++) for (let x = 0; x < P; x++) { const v = ps.I[y * P + x]; if (v > mx * 1e-4) { const d = tr((x - h) * ps.dx, (y - h) * ps.dx); pts.push([d[0], d[1], v / sum * T]); } }
           }
           // rayon à 99 % d'énergie
           const rr = pts.map(q => [Math.hypot(q[0], q[1]), q[2]]).sort((a, b) => a[0] - b[0]); let acc = 0; const et = rr.reduce((a, b) => a + b[1], 0);
@@ -1834,6 +1857,37 @@ const OE = (() => {
     const Sin = 2 * S, m2 = Math.max(src.w, src.h), out = [];
     const bil = (A, x, y) => { const x0 = Math.floor(x), y0 = Math.floor(y), fx = x - x0, fy = y - y0, W = src.w, Hh = src.h; const g = (xx, yy) => A[Math.min(Hh - 1, Math.max(0, yy)) * W + Math.min(W - 1, Math.max(0, xx))]; return g(x0, y0) * (1 - fx) * (1 - fy) + g(x0 + 1, y0) * fx * (1 - fy) + g(x0, y0 + 1) * (1 - fx) * fy + g(x0 + 1, y0 + 1) * fx * fy; };
     const geo = {};
+    // cellules de la grille de cartographie à ignorer : orientation inversée ou étalement anormal (repli de la correspondance objet → image,
+    // p. ex. rayons au-delà de 90° sur un dôme hémisphérique, qui frappent le côté opposé de la sphère image)
+    const cellOK = {};
+    for (const wi of uniq) {
+      const m = maps[wi], ok = new Uint8Array((GM - 1) * (GM - 1)), X = (i, j, c) => m[(i * GM + j) * 2 + c];
+      const cr = (i, j) => [(X(i, j + 1, 0) - X(i, j, 0)) * (X(i + 1, j, 1) - X(i, j, 1)) - (X(i, j + 1, 1) - X(i, j, 1)) * (X(i + 1, j, 0) - X(i, j, 0)),
+        (X(i + 1, j + 1, 0) - X(i + 1, j, 0)) * (X(i + 1, j + 1, 1) - X(i, j + 1, 1)) - (X(i + 1, j + 1, 1) - X(i + 1, j, 1)) * (X(i + 1, j + 1, 0) - X(i, j + 1, 0))];
+      const dg = (i, j) => Math.max(Math.hypot(X(i + 1, j + 1, 0) - X(i, j, 0), X(i + 1, j + 1, 1) - X(i, j, 1)), Math.hypot(X(i + 1, j, 0) - X(i, j + 1, 0), X(i + 1, j, 1) - X(i, j + 1, 1)));
+      const c0 = (GM - 1) >> 1, ref = Math.sign(cr(c0, c0)[0]) || 1;
+      const dmax = 3 * Math.max(dg(c0, c0), dg(c0 - 1, c0 - 1), dg(c0, c0 - 1), dg(c0 - 1, c0)) || Infinity;
+      for (let i = 0; i < GM - 1; i++) for (let j = 0; j < GM - 1; j++) { const [p, q] = cr(i, j); ok[i * (GM - 1) + j] = Math.sign(p) === ref && Math.sign(q) === ref && dg(i, j) <= dmax ? 1 : 0; }
+      cellOK[wi] = ok;
+      // cellules rejetées : subdivision NS × NS par rayons directs, on ne garde que les sous-cellules saines (bord du champ utile, horizon d'un dôme)
+      const bad = []; for (let q = 0; q < ok.length; q++) if (!ok[q]) bad.push(q);
+      const sub = new Map(), NS = 6; cellOK[wi].sub = sub; cellOK[wi].NS = NS;
+      if (bad.length <= 600) for (const q of bad) {
+        const i = Math.floor(q / (GM - 1)), j = q % (GM - 1), sm = new Float64Array((NS + 1) * (NS + 1) * 2).fill(NaN), so = new Uint8Array(NS * NS);
+        for (let b = 0; b <= NS; b++) for (let a = 0; a <= NS; a++) {
+          const u = -1 + 2 * (j + a / NS) / (GM - 1), v = -1 + 2 * (i + b / NS) / (GM - 1), rr = ray(M, wi, fobj(u, v), 0, 0);
+          if (!rr.vig && isFinite(rr.x)) { const [Xx, Yy] = AM ? AM.A(rr.x, rr.y) : [rr.x, rr.y]; sm[(b * (NS + 1) + a) * 2] = Xx; sm[(b * (NS + 1) + a) * 2 + 1] = Yy; }
+        }
+        const Y = (b, a, c) => sm[(b * (NS + 1) + a) * 2 + c]; let any = 0;
+        for (let b = 0; b < NS; b++) for (let a = 0; a < NS; a++) {
+          const p1 = (Y(b, a + 1, 0) - Y(b, a, 0)) * (Y(b + 1, a, 1) - Y(b, a, 1)) - (Y(b, a + 1, 1) - Y(b, a, 1)) * (Y(b + 1, a, 0) - Y(b, a, 0));
+          const p2 = (Y(b + 1, a + 1, 0) - Y(b + 1, a, 0)) * (Y(b + 1, a + 1, 1) - Y(b, a + 1, 1)) - (Y(b + 1, a + 1, 1) - Y(b + 1, a, 1)) * (Y(b + 1, a + 1, 0) - Y(b, a + 1, 0));
+          const d1 = Math.max(Math.hypot(Y(b + 1, a + 1, 0) - Y(b, a, 0), Y(b + 1, a + 1, 1) - Y(b, a, 1)), Math.hypot(Y(b + 1, a, 0) - Y(b, a + 1, 0), Y(b + 1, a, 1) - Y(b, a + 1, 1)));
+          if (Math.sign(p1) === ref && Math.sign(p2) === ref && d1 <= dmax / NS * 2) { so[b * NS + a] = 1; any = 1; }
+        }
+        if (any) sub.set(q, { m: sm, ok: so });
+      }
+    }
     for (const wi of uniq) {
       const m = maps[wi], val = [new Float32Array(S * S), new Float32Array(S * S), new Float32Array(S * S)], wgt = new Float32Array(S * S);
       for (let b = 0; b < Sin; b++) for (let a = 0; a < Sin; a++) {
@@ -1841,9 +1895,18 @@ const OE = (() => {
         const sx = u * m2 / 2 + src.w / 2 - 0.5, sy = -v * m2 / 2 + src.h / 2 - 0.5;
         if (sx < -0.5 || sy < -0.5 || sx > src.w - 0.5 || sy > src.h - 0.5) continue;
         const gu = (u + 1) / 2 * (GM - 1), gv = (v + 1) / 2 * (GM - 1), i0 = Math.min(GM - 2, Math.floor(gv)), j0 = Math.min(GM - 2, Math.floor(gu)), fu = gu - j0, fv = gv - i0;
-        const P = (i, j, c) => m[((i0 + i) * GM + j0 + j) * 2 + c];
-        const x = P(0, 0, 0) * (1 - fu) * (1 - fv) + P(0, 1, 0) * fu * (1 - fv) + P(1, 0, 0) * (1 - fu) * fv + P(1, 1, 0) * fu * fv;
-        const y = P(0, 0, 1) * (1 - fu) * (1 - fv) + P(0, 1, 1) * fu * (1 - fv) + P(1, 0, 1) * (1 - fu) * fv + P(1, 1, 1) * fu * fv;
+        let x, y;
+        if (cellOK[wi][i0 * (GM - 1) + j0]) {
+          const P = (i, j, c) => m[((i0 + i) * GM + j0 + j) * 2 + c];
+          x = P(0, 0, 0) * (1 - fu) * (1 - fv) + P(0, 1, 0) * fu * (1 - fv) + P(1, 0, 0) * (1 - fu) * fv + P(1, 1, 0) * fu * fv;
+          y = P(0, 0, 1) * (1 - fu) * (1 - fv) + P(0, 1, 1) * fu * (1 - fv) + P(1, 0, 1) * (1 - fu) * fv + P(1, 1, 1) * fu * fv;
+        } else { // cellule subdivisée
+          const CO = cellOK[wi], sc = CO.sub.get(i0 * (GM - 1) + j0); if (!sc) continue; const NS = CO.NS;
+          const su = Math.min(1, Math.max(0, fu)) * NS, sv = Math.min(1, Math.max(0, fv)) * NS, a0 = Math.min(NS - 1, Math.floor(su)), b0 = Math.min(NS - 1, Math.floor(sv)), ga = su - a0, gb = sv - b0;
+          if (!sc.ok[b0 * NS + a0]) continue; const Q = (b, a, c) => sc.m[((b0 + b) * (NS + 1) + a0 + a) * 2 + c];
+          x = Q(0, 0, 0) * (1 - ga) * (1 - gb) + Q(0, 1, 0) * ga * (1 - gb) + Q(1, 0, 0) * (1 - ga) * gb + Q(1, 1, 0) * ga * gb;
+          y = Q(0, 0, 1) * (1 - ga) * (1 - gb) + Q(0, 1, 1) * ga * (1 - gb) + Q(1, 0, 1) * (1 - ga) * gb + Q(1, 1, 1) * ga * gb;
+        }
         if (!isFinite(x) || !isFinite(y)) continue;
         const cc = (x + H) / pix - 0.5, rr = (H - y) / pix - 0.5, c0 = Math.floor(cc), r0 = Math.floor(rr), fc = cc - c0, fr = rr - r0;
         const vs = [0, 1, 2].map(c => chW[c] === wi ? bil(src.ch[c], sx, sy) : 0);
@@ -1858,23 +1921,99 @@ const OE = (() => {
     for (let c = 0; c < 3; c++) {
       const wi = chW[c], img = geo[wi][c], o = new Float32Array(S * S), Kw = kern[wi];
       const [, Ex, Ey] = ctr.find(q => q[0] === wi);
+      // nœud de PSF valable si au moins une cellule voisine de la cartographie est saine (sinon : rayon principal replié, PSF non représentative)
+      const nOK = new Uint8Array(NP * NP), st = (GM - 1) / (NP - 1), CO = cellOK[wi];
+      for (let ii = 0; ii < NP; ii++) for (let jj = 0; jj < NP; jj++) { const gi = ii * st, gj = jj * st;
+        for (const [a, b] of [[gi - 1, gj - 1], [gi - 1, gj], [gi, gj - 1], [gi, gj]]) if (a >= 0 && b >= 0 && a < GM - 1 && b < GM - 1 && CO[a * (GM - 1) + b]) nOK[ii * NP + jj] = 1; }
       for (let row = 0; row < S; row++) for (let col = 0; col < S; col++) {
         const x = -H + (col + 0.5) * pix, y = H - (row + 0.5) * pix;
         const u = Math.max(-1, Math.min(1, x / (Ex || 1))), v = Math.max(-1, Math.min(1, y / (Ey || 1)));
         const gu = (u + 1) / 2 * (NP - 1), gv = (v + 1) / 2 * (NP - 1), i0 = Math.min(NP - 2, Math.floor(gv)), j0 = Math.min(NP - 2, Math.floor(gu)), fu = gu - j0, fv = gv - i0;
-        let acc = 0;
+        let acc = 0, wsum = 0; // PSF absentes (champ sans rayon) exclues de l'interpolation, poids renormalisés
         const W4 = [[i0, j0, (1 - fu) * (1 - fv)], [i0, j0 + 1, fu * (1 - fv)], [i0 + 1, j0, (1 - fu) * fv], [i0 + 1, j0 + 1, fu * fv]];
         const p = row * S + col;
         for (const [ii, jj, ww] of W4) {
-          if (ww < 1e-6) continue; const kk = Kw[ii * NP + jj]; let a = 0;
+          if (ww < 1e-6) continue; const kk = Kw[ii * NP + jj]; if (!kk.w.length || !nOK[ii * NP + jj]) continue; wsum += ww; let a = 0;
           for (let q = 0; q < kk.w.length; q++) { const rr = row - kk.dr[q], cc = col - kk.dc[q]; if (rr >= 0 && rr < S && cc >= 0 && cc < S) a += img[p - kk.off[q]] * kk.w[q]; }
           acc += ww * a;
         }
-        o[p] = acc;
+        o[p] = wsum > 1e-6 ? acc / wsum : 0;
       }
       out.push(o);
     }
-    return { S, ch: out, pix, H, fm, K, chW, under };
+    return { S, ch: out, pix, H, fm, K, chW, under, arc: !!AM };
+  }
+
+  /** Vue 3D de l'image simulée posée sur la surface image (lancer de rayons depuis une caméra, intersection exacte conique + Newton pour les asphères).
+   *  r : résultat d'imageSim (ou { S, pix, H, ch }) ; cam : { mode: 'in' (œil au centre de courbure, regard vers le sommet) | 'out' (orbite extérieure),
+   *  yaw, pitch (°), fov (°, mode 'in'), dist (× taille, mode 'out'), upright } ; renvoie { data: Uint8ClampedArray RGBA W×H, R, rmax, eye }. */
+  function surfView(M, r, cam, W, H, o = {}) {
+    const sf = M.ctxs[M.pw].s[M.N], c = sf.c || 0, k1 = 1 + (sf.k || 0), asp = !!(sf.ff || sf.tor || ASPK.some(a => sf[a]));
+    const rmax = Math.min(M.S[M.N].sd > 0 ? M.S[M.N].sd : r.H, r.H * Math.SQRT2), chs = o.ch || r.ch, S = r.S;
+    const bg = o.bg || [16, 20, 28], up0 = cam.upright ? -1 : 1, D = Math.PI / 180;
+    const zEdge = sag(sf, rmax, 0); // flèche au bord de l'ouverture utile
+    let eye, fwd, upv, fov;
+    const rot = (v, ax, a) => { const [x, y, z] = v, [u, w, q] = ax, C = Math.cos(a), Sn = Math.sin(a), d = u * x + w * y + q * z; // Rodrigues
+      return [u * d * (1 - C) + x * C + (-q * y + w * z) * Sn, w * d * (1 - C) + y * C + (q * x - u * z) * Sn, q * d * (1 - C) + z * C + (-w * x + u * y) * Sn]; };
+    const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    const nrm = a => { const l = Math.hypot(...a) || 1; return a.map(v => v / l); };
+    if (cam.mode === 'out') {
+      fov = 40; const ze = isFinite(zEdge) ? zEdge : 0, rb = Math.hypot(rmax, ze / 2), hmin = Math.atan(Math.tan(fov * D / 2) * Math.min(1, W / H)); // la surface entière tient dans le cadre
+      const tgt = [0, 0, ze / 2], dist = (cam.dist || 1) * 1.1 * rb / Math.sin(hmin), a = (cam.yaw ?? 30) * D, b = (cam.pitch ?? 25) * D;
+      // par défaut la caméra est du côté de la lumière incidente (−z), décalée de l'axe
+      const dir = [Math.sin(a) * Math.cos(b), Math.sin(b), -Math.cos(a) * Math.cos(b)];
+      eye = tgt.map((v, i) => v + dist * dir[i]); fwd = nrm(tgt.map((v, i) => v - eye[i]));
+      upv = Math.abs(fwd[1]) > 0.999 ? [0, 0, 1] : [0, 1, 0];
+    } else {
+      // œil au centre de courbure (surface plane : sur l'axe, à 2 rmax devant), regard vers le sommet puis orienté par lacet / tangage
+      const zc = c ? 1 / c : -2 * rmax; eye = [0, 0, zc]; fwd = [0, 0, zc > 0 ? -1 : 1]; upv = [0, 1, 0];
+      const yv = (cam.yaw || 0) * D, pv = (cam.pitch || 0) * D;
+      fwd = rot(fwd, [0, 1, 0], yv); upv = rot(upv, [0, 1, 0], yv); const rt = nrm(cross(fwd, upv)); fwd = rot(fwd, rt, pv); upv = rot(upv, rt, pv);
+      fov = Math.max(10, Math.min(170, cam.fov || 90));
+    }
+    const right = nrm(cross(fwd, upv)), upn = nrm(cross(right, fwd)), th = Math.tan(fov * D / 2), asr = W / H;
+    const out = new Uint8ClampedArray(W * H * 4), sx = [0, 0, 0], AM = r.arc ? arcMap(M) : null;
+    const valid = (x, y, z) => x * x + y * y <= rmax * rmax * (1 + 1e-9) && (c === 0 || (c * z >= -1e-9 * Math.abs(z || 1) && k1 * c * z <= 1 + 1e-9));
+    const look = (x, y, sh) => { // échantillonnage bilinéaire de l'image simulée au point (x, y) de la surface
+      if (AM) [x, y] = AM.A(x, y); x *= up0; y *= up0; const cc = (x + r.H) / r.pix - 0.5, rr = (r.H - y) / r.pix - 0.5; if (cc < -0.5 || rr < -0.5 || cc > S - 0.5 || rr > S - 0.5) return false;
+      const c0 = Math.max(0, Math.min(S - 2, Math.floor(cc))), r0 = Math.max(0, Math.min(S - 2, Math.floor(rr))), fc = Math.max(0, Math.min(1, cc - c0)), fr = Math.max(0, Math.min(1, rr - r0)), q = r0 * S + c0;
+      for (let k = 0; k < 3; k++) { const a = chs[k]; sx[k] = sh * ((a[q] * (1 - fc) + a[q + 1] * fc) * (1 - fr) + (a[q + S] * (1 - fc) + a[q + S + 1] * fc) * fr); }
+      return true; };
+    for (let py = 0; py < H; py++) for (let px = 0; px < W; px++) {
+      const u = ((2 * (px + 0.5) / W) - 1) * th * asr, v = (1 - 2 * (py + 0.5) / H) * th;
+      const d = nrm([fwd[0] + u * right[0] + v * upn[0], fwd[1] + u * right[1] + v * upn[1], fwd[2] + u * right[2] + v * upn[2]]);
+      // intersection avec la conique de base : c ρ² − 2z + (1+k) c z² = 0 (plan z = 0 si c = 0)
+      const ts = [];
+      if (c === 0) { if (Math.abs(d[2]) > 1e-12) ts.push(-eye[2] / d[2]); }
+      else {
+        const A = c * (d[0] * d[0] + d[1] * d[1]) + k1 * c * d[2] * d[2], B = 2 * (c * (eye[0] * d[0] + eye[1] * d[1]) + k1 * c * eye[2] * d[2] - d[2]),
+          C = c * (eye[0] * eye[0] + eye[1] * eye[1]) + k1 * c * eye[2] * eye[2] - 2 * eye[2];
+        if (Math.abs(A) < 1e-14) { if (Math.abs(B) > 1e-14) ts.push(-C / B); }
+        else { const Dd = B * B - 4 * A * C; if (Dd >= 0) { const sq = Math.sqrt(Dd), q = -0.5 * (B + Math.sign(B || 1) * sq); ts.push(q / A, C / q); } }
+      }
+      ts.sort((a, b) => a - b);
+      let hit = null;
+      for (let t of ts) {
+        if (!(t > 1e-9)) continue;
+        if (asp) for (let it = 0; it < 12; it++) { // Newton sur f(t) = z(t) − sag(x(t), y(t))
+          const x = eye[0] + t * d[0], y = eye[1] + t * d[1], z = eye[2] + t * d[2], f = z - sag(sf, x, y), g = sGrad(sf, x, y), fp = d[2] - g[0] * d[0] - g[1] * d[1];
+          if (!isFinite(f) || Math.abs(fp) < 1e-12) { t = NaN; break; } const dt = f / fp; t -= dt; if (Math.abs(dt) < 1e-10) break; }
+        if (!(t > 1e-9)) continue;
+        const x = eye[0] + t * d[0], y = eye[1] + t * d[1], z = eye[2] + t * d[2];
+        if (valid(x, y, z)) { hit = [x, y, z]; break; }
+      }
+      const q = (py * W + px) * 4; let ok = false;
+      if (hit) {
+        let sh = 1;
+        if (cam.mode === 'out') { const g = sGrad(sf, hit[0], hit[1]), n = nrm([-g[0], -g[1], 1]), cs = n[0] * d[0] + n[1] * d[1] + n[2] * d[2]; sh = 0.35 + 0.65 * Math.abs(cs); if (cs < 0 === (c >= 0)) sh *= 0.8; }
+        ok = look(hit[0], hit[1], sh);
+        if (!ok) { for (let k = 0; k < 3; k++) sx[k] = 0.16 * sh; ok = true; } // surface hors de l'image simulée : gris
+      }
+      if (ok) { for (let k = 0; k < 3; k++) out[q + k] = Math.round(255 * Math.max(0, Math.min(1, sx[k]))); }
+      else { out[q] = bg[0]; out[q + 1] = bg[1]; out[q + 2] = bg[2]; }
+      out[q + 3] = 255;
+    }
+    return { data: out, R: c ? 1 / c : Infinity, rmax, eye, fov };
   }
 
   /* ---------------- Détecteur ---------------- */
@@ -3088,7 +3227,7 @@ const OE = (() => {
     return out;
   }
 
-  return { ghosts, MCT, mcOn, mcSync, mcSet, mcLoad, mcApply, mcCtl, mcAddOp, mcSummary, fieldSweep, throughFocus, mtfField, beamArea, relIllum, distGrid, tolTrialD, DEG, fiberInfo, binPSF, detMTF, extSource, binImage, imageSim, polPupil, polOut, POLSTATES, TOLT, TOLC, LT, quickFocus, wlSel, opValue, parseModel, fmtModel, glassNearest, glassPool, toModel, subTry, tolBase, tolDefaults, tolFreeze, tolItems, tolGen, tolApplicable, tolLabel, tolApply, tolWorse, tolSens, tolInverse, tolTrial, tolRebuild, tolValue, niceDown, rng, mtfAt, compensate, criterion, bestFocus, tolEval, focusStep, tolDraw, frames, toGlobal, mv, sGrad, fieldDir, catalog, glassN, glassRecord, glassProps, glassTau, sysTau, addGlasses, parseAGF, cats: () => [...CATS], dispN, glassInfo, glassKey, isMirror, isAir, curv, sag, prepare, ray, trace, spot, rayFan, opdFan,
+  return { surfView, arcMap, ghosts, MCT, mcOn, mcSync, mcSet, mcLoad, mcApply, mcCtl, mcAddOp, mcSummary, fieldSweep, throughFocus, mtfField, beamArea, relIllum, distGrid, tolTrialD, DEG, fiberInfo, binPSF, detMTF, extSource, binImage, imageSim, polPupil, polOut, POLSTATES, TOLT, TOLC, LT, quickFocus, wlSel, opValue, parseModel, fmtModel, glassNearest, glassPool, toModel, subTry, tolBase, tolDefaults, tolFreeze, tolItems, tolGen, tolApplicable, tolLabel, tolApply, tolWorse, tolSens, tolInverse, tolTrial, tolRebuild, tolValue, niceDown, rng, mtfAt, compensate, criterion, bestFocus, tolEval, focusStep, tolDraw, frames, toGlobal, mv, sGrad, fieldDir, catalog, glassN, glassRecord, glassProps, glassTau, sysTau, addGlasses, parseAGF, cats: () => [...CATS], dispN, glassInfo, glassKey, isMirror, isAir, curv, sag, prepare, ray, trace, spot, rayFan, opdFan,
     wavefront, zernFit, ZN37, psf, psfGrid, mtf, mtfGeo, pupilScale, otfAC, mtfOne, mtfDL, encircled, footprint, fieldCurves, seidel, chromShift, ZN, zernBasis,
     srcCoupling, smCoupling, sysTransmission, srcModelDesc, pupilCells, srcApod, sysApod, apodEdgeI, OPS, OPG, meritUpgrade, meritPupil, gaussLegendre, meritR, consViol, getVars, getVal, setVal, residuals, meritOf, optStep, pupilGrid, indices, paraxial,
     ASPK, FTYPES, vigMap, modelN, aimMode, setVignetting, convertFields, thermalScan, glassTherm, nAir, envN, envCtx, isSolid };
@@ -4405,6 +4544,8 @@ const GLOSS = [
   ['Lambertien', 'Lambertian', 'Émetteur ou diffuseur de luminance identique dans toutes les directions (intensité ∝ cos θ) ; couplage dans une ON : sin²u.', 'source'],
   ['Lentille de champ', 'field lens', 'Lentille placée près d\'une image intermédiaire : elle repositionne la pupille sans changer le grandissement, réduit le vignetage.', ''],
   ['Lentille idéale', 'ideal lens, paraxial lens, PARAXIAL', 'Lentille mince parfaite de focale donnée (surface « paraxiale » de Zemax), parfaite à son conjugué de travail.', 'elements'],
+  ['Longueur d\'arc (image le long de la surface)', 'arc length, curved image surface, dome', 'Distance mesurée sur une surface image courbe depuis son sommet, le long d\'un méridien : s = R·asin(ρ/R) pour une sphère. Coordonnées utilisées par la simulation d\'image pour un dôme ou une surface focale courbe, au lieu de la projection sur le plan tangent qui écrase les bords.', 'imgsim'],
+  ['f-thêta (projection équidistante)', 'f-theta, equidistant fisheye, azimuthal equidistant', 'Loi de projection r = f·θ : la distance au centre de l\'image est proportionnelle à l\'angle. Objectifs de scanners, fisheyes de projection de planétarium (une carte du ciel en projection azimutale équidistante est alors restituée fidèlement sur le dôme).', 'imgsim'],
   ['Longueur de Rayleigh', 'Rayleigh range, z<sub>R</sub>', 'Distance π w₀²/λ sur laquelle un faisceau gaussien reste à peu près collimaté (section ×2).', 'formules'],
   ['Luminance', 'radiance, luminance', 'Flux par unité de surface et d\'angle solide ; se conserve dans un système sans pertes (comme l\'étendue).', 'formules'],
   ['M² (facteur de qualité)', 'beam quality factor, M²', 'Rapport de la divergence d\'un faisceau réel à celle d\'un faisceau gaussien de même col ; 1 pour un mode gaussien parfait.', ''],
@@ -4693,9 +4834,15 @@ Les combinaisons ont été optimisées dans Focale (spot, front d'onde) : ce son
 <li>Chaque point est envoyé à sa position image réelle par interpolation des <b>rayons principaux</b> : la <b>distorsion</b> et le <b>chromatisme latéral</b> sont inclus.</li>
 <li>L'image est convoluée par une <b>PSF qui varie dans le champ</b> (grille 5×5, interpolation bilinéaire), calculée par diffraction ou, si le front d'onde dépasse 1,5 λ RMS, à partir du spot géométrique.</li>
 <li>Les canaux <b>rouge, vert, bleu</b> utilisent respectivement la plus grande, la médiane et la plus petite longueur d'onde du système.</li>
-<li>Le <b>vignetage</b> est pris en compte (fraction de pupille transmise).</li></ol>
+<li>Le <b>vignetage</b> est pris en compte (fraction de pupille transmise).</li>
+<li>Les zones où la correspondance objet → image se <b>replie</b> (rayons principaux qui frappent la surface image du mauvais côté, p. ex. au-delà de l'horizon d'un dôme, ou coins de la scène hors du champ utile) sont détectées et ne sont plus étalées sur l'image : les mailles de la grille 17×17 dont l'orientation s'inverse ou qui s'étirent anormalement sont subdivisées en 6×6 par des rayons directs et seules les parties saines sont gardées. Les PSF de ces zones sont exclues de l'interpolation, et les rayons aberrants d'un spot sont écartés.</li></ol>
+<p><b>Surface image courbe</b> (dôme de planétarium, surface focale courbe) : la case <b>« le long de la surface »</b> calcule l'image en coordonnées mesurées <i>sur</i> la surface — longueur d'arc méridienne depuis le sommet, s = asin(ρ/R)·R pour une sphère — au lieu de la projeter sur le plan tangent au sommet, qui écrase les bords (sur un dôme hémisphérique, l'horizon serait réduit à un trait). Pour un dôme vu depuis son centre, cette image est la carte azimutale équidistante de ce que voit le public : avec un objectif f-θ, elle doit reproduire la scène tournée de 180°. Cochée d'office quand la surface est fortement courbée (demi-diamètre / rayon &gt; 0,3), décochée avec un détecteur (toujours plan).</p>
+<p><b>Vue 3D</b> (boutons <b>2D / 3D</b>) : l'image simulée est posée sur la surface image réelle (conique et asphères) et rendue par lancer de rayons. Deux points de vue :</p>
+<ul><li><b>Depuis le centre de courbure</b> : l'œil est au centre de la sphère image (sur l'axe à deux demi-diamètres devant une surface plane), regard vers le sommet — ce que voit un spectateur placé au centre d'un dôme. Glisser pour orienter le regard (vers l'horizon par exemple), molette pour le champ de vision (15 à 170°, 90° par défaut ; au-delà de 120° la perspective étire fortement les bords).</li>
+<li><b>Vue extérieure</b> : orbite autour de la surface, éclairage rasant pour en percevoir la forme ; glisser pour tourner, molette pour la distance.</li></ul>
+<p>Double-clic : vue initiale. La vue suit la case « redresser ». Vu depuis le côté de la lumière incidente (centre du dôme), un texte de la scène apparaît en miroir : Focale place l'image de la scène telle qu'on la voit depuis l'objectif ; sur une vraie diapositive, regardée côté lampe, il faut donc la retourner (miroir) pour que le public lise le texte à l'endroit.</p>
 <p>L'image est inversée comme dans un vrai objectif ; cochez « redresser » pour la remettre à l'endroit. Mires : <b>USAF 1951</b> (groupes 0 à 5, six éléments par groupe au pas 2^(1/6), bord incliné, étoile de Siemens), texte, grille (distorsion), champ d'étoiles (PSF dans le champ), étoile de Siemens, damier, mire couleur (chromatisme).</p>
-<p class="hint">Le calcul prend environ une seconde ; il est relancé automatiquement après une modification (ou avec ▶ Simuler).</p>` },
+<p class="hint">Le calcul prend environ une seconde ; il est relancé automatiquement après une modification (ou avec ▶ Simuler). Les images importées sont réduites à 1024 pixels au plus (côté le plus long). Exemple : <i>Projection → Fisheye de projection f-θ 180° (dôme 1,5 m)</i>, avec une carte du ciel en projection azimutale équidistante (zénith au centre, horizon sur le cercle inscrit).</p>` },
 
   { id: 'detecteur', t: 'Détecteur', h: `
 <p>Carte <b>Détecteur</b> (panneau de gauche) : cochez <i>Ajouter un détecteur</i> puis renseignez le <b>pas des pixels</b> (µm, pixels carrés), le <b>format</b> (pixels X × Y), le <b>taux de remplissage</b> (% de la surface du pixel ; zone active carrée centrée de côté p·√ff), et pour le bilan radiométrique et le bruit : profondeur (bits), capacité du puits (e⁻), bruit de lecture (e⁻ rms), niveau de signal (% du puits), <b>rendement quantique</b> (%), <b>temps de pose</b> (ms) et <b>courant d'obscurité</b> (e⁻/s/pixel). Des préréglages aux valeurs typiques de fiches techniques sont proposés (CMOS 3,45 µm, sCMOS 6,5 µm, CCD refroidi 13 µm, InGaAs 15 µm, smartphone 1 µm).</p>
@@ -5935,6 +6082,16 @@ const SAMPLES = (() => {
         S(Infinity, 4, 'N-BK7', { comment: 'Lentille convergente f = 100' }), S(-51.5, 10), S(Infinity, 100, '', { elem: 'ideal', fid: 100, tsolve: 'M', comment: 'Lentille idéale f=100 (contrôle de la collimation)' }),
         S(Infinity, 0, '', { comment: 'Plan focal' })],
     }),
+    'Fisheye de projection f-θ 180° (dôme 1,5 m)': () => base({
+      title: 'Fisheye de projection f-θ 180° — diapositive Ø24 mm sur dôme hémisphérique de 1,5 m', aperture: { type: 'NA', value: 0.1, obscuration: 0 }, fieldType: 'height', aimMode: 'chief',
+      fields: [{ y: 0, w: 1 }, { y: 4, w: 1 }, { y: 7, w: 1 }, { y: 9.5, w: 1 }, { y: 11, w: 1 }, { y: 12, w: 1 }],
+      surfaces: [S(Infinity, 25.582, '', { comment: 'Diapositive (carte) Ø24' }), S(47.4816, 2.0645, 'N-LAK9', { comment: 'L1 biconvexe' }), S(-97.8137, 0.2498),
+        S(15.2743, 5.9988, 'N-LAK9', { comment: 'L2 ménisque convergent' }), S(32.5668, 0.2674), S(10.3424, 2.3573, 'N-SF66', { comment: 'L3-L4 doublet collé' }),
+        S(5.7249, 1.8206, 'N-PK52A'), S(13.5179, 0.49), S(Infinity, 17.5767, '', { stop: true, comment: 'Diaphragme' }), S(79.2258, 20.0317, 'N-SF66', { comment: 'L5-L6 doublet collé' }),
+        S(-50.5899, 7.1395, 'N-LAK9'), S(370.5475, 9.7891), S(-31.4403, 1.4985, 'N-LASF44', { comment: 'L7 ménisque divergent' }), S(-242.8051, 17.9757),
+        S(-31.631, 2.5439, 'N-LASF44', { comment: 'L8 ménisque frontal' }), S(-94.1958, 726.4489, '', { comment: 'Dôme centré sur la pupille réelle' }),
+        S(-750, 0, '', { comment: 'Dôme Ø1500 (image)' })],
+    }),
   };
   /** catégories du menu Exemples (ordre d'affichage) */
   const CATS = [
@@ -5944,6 +6101,7 @@ const SAMPLES = (() => {
     ['Télescopes à miroirs', ['Miroir parabolique f/4 (Newton)', 'Newton replié (miroir plan à 45°)', 'Télescope Cassegrain F/7.5', 'Ritchey-Chrétien F/8', 'Chambre de Schmidt F/2']],
     ['Oculaires, microscopie, relais', ['Oculaire de Plössl f=25', 'Objectif de microscope 10× ON 0,25', 'Système fini 1:1 (relais)', 'Expanseur de faisceau Galilée ×4']],
     ['Composants spéciaux', ['Spectrographe à réseau 600 traits/mm', 'Polariseur + lame quart d\'onde']],
+    ['Projection', ['Fisheye de projection f-θ 180° (dôme 1,5 m)']],
   ];
   Object.defineProperty(L, '_cats', { value: CATS, enumerable: false });
   return L;
@@ -7465,7 +7623,9 @@ function paneHeader(pi) {
   if (p.type === 'imgsim') h += `<select data-p="src">${SIMSRC.map(([k, l]) => `<option value="${k}" ${(p.src || 'mire') === k ? 'selected' : ''}>${l}</option>`).join('')}${App.userImg ? `<option value="user" ${p.src === 'user' ? 'selected' : ''}>${esc(App.userImg.name)}</option>` : ''}</select><button class="bt" data-p="load" style="height:24px">Image</button>
     <select data-p="res">${[128, 192, 256, 384].map(r => `<option value="${r}" ${(p.res || 192) == r ? 'selected' : ''}>${r} px</option>`).join('')}</select>
     <label title="Demi-champ objet couvert par l'image (vide : champ max du système)">½ champ <input class="in" data-p="fov" style="width:52px;height:22px" value="${p.fov || ''}" placeholder="auto"></label>
-    <label><input type="checkbox" data-p="upright" ${p.upright ? 'checked' : ''}>redresser</label><button class="bt" data-p="run" style="height:24px">▶ Simuler</button>`;
+    <label><input type="checkbox" data-p="upright" ${p.upright ? 'checked' : ''}>redresser</label><button class="bt" data-p="run" style="height:24px">▶ Simuler</button>
+    ${M && M.ok && simCurved(M) > 0 && !(det().on && p.det !== false) ? `<label title="Surface image courbe : calculer l'image en coordonnées mesurées le long de la surface (longueur d'arc depuis le sommet) plutôt que projetée sur le plan tangent au sommet. Indispensable pour un dôme : le plan tangent écrase les bords."><input type="checkbox" data-p="arc" ${simArc(p, M) ? 'checked' : ''}>le long de la surface</label>` : ''}
+    <span class="seg sm"><button data-p="view2" class="${p.view === '3d' ? '' : 'on'}" title="Image dans le repère plan de la surface image">2D</button><button data-p="view3" class="${p.view === '3d' ? 'on' : ''}" title="Image posée sur la surface image (courbe), vue en 3D : glisser pour orienter, molette pour le champ de vision ou la distance, double-clic pour revenir à la vue initiale">3D</button></span>${p.view === '3d' ? `<select data-p="cam" title="Point de vue de la vue 3D"><option value="in" ${p.cam !== 'out' ? 'selected' : ''}>Depuis le centre de courbure</option><option value="out" ${p.cam === 'out' ? 'selected' : ''}>Vue extérieure</option></select>` : ''}`;
   if (p.type === 'glass') h += `<select data-p="cat"><option value="">Tous les catalogues</option>${OE.cats().map(k => `<option ${p.cat === k ? 'selected' : ''}>${k}</option>`).join('')}</select>`;
   if (p.type === 'psf' && det().on) h += `<label title="PSF intégrée sur les pixels du détecteur"><input type="checkbox" data-p="pix" ${p.pix ? 'checked' : ''}>pixels</label>`;
   if (p.type === 'psf') h += `<span class="seg sm"><button data-p="view2" class="${p.view === '3d' ? '' : 'on'}" title="Carte 2D">2D</button><button data-p="view3" class="${p.view === '3d' ? 'on' : ''}" title="Surface 3D (glisser pour tourner)">3D</button></span><label><input type="checkbox" data-p="log" ${p.log ? 'checked' : ''}>log</label><label class="zr" title="Zoom continu de ×0,5 à ×5 (ou molette sur la PSF)">zoom <input type="range" data-p="zoom" min="0.5" max="5" step="0.05" value="${psfZoom(p)}"><span class="zv">×${psfZoom(p).toFixed(2)}</span></label><button class="bt" data-p="zfit" style="height:24px" title="Ajuster : zoom ×1${p.view === '3d' ? ' et orientation 3D par défaut' : ''} (ou double-clic sur la PSF)">Ajuster</button>`;
@@ -7514,6 +7674,18 @@ function setupPaneEvents(el) {
     e.preventDefault(); const x0 = e.clientX, y0 = e.clientY, a0 = p.yaw ?? -35, b0 = p.pitch ?? 28;
     const mv = ev => { p._drag = true; p.yaw = a0 + (ev.clientX - x0) * 0.5; p.pitch = Math.max(5, Math.min(89, b0 + (ev.clientY - y0) * 0.4)); paneBody(pi); }, up = () => { window.removeEventListener('mousemove', mv); window.removeEventListener('mouseup', up); delete p._drag; paneBody(pi); save(); };
     window.addEventListener('mousemove', mv); window.addEventListener('mouseup', up); });
+  // simulation d'image en 3D : glisser = orienter (regard ou orbite), molette = champ de vision / distance, double-clic = vue initiale
+  const sim3 = e => { const pane = e.target.closest('.pane'); if (!pane || !e.target.closest('.pb canvas')) return null; const pi = +pane.dataset.i, p = App.panes[pi]; return p && p.type === 'imgsim' && p.view === '3d' ? [pi, p] : null; };
+  const sim3draw = pi => { cancelAnimationFrame(App._s3); App._s3 = requestAnimationFrame(() => paneBody(pi)); };
+  el.addEventListener('mousedown', e => { if (e.button !== 0) return; const q = sim3(e); if (!q) return; const [pi, p] = q; e.preventDefault();
+    const x0 = e.clientX, y0 = e.clientY, out = p.cam === 'out', a0 = p.cyaw ?? (out ? 30 : 0), b0 = p.cpitch ?? (out ? 25 : 0), cv = e.target.closest('canvas'); cv.style.cursor = 'grabbing';
+    const mv = ev => { p._drag = true; const k = out ? 0.5 : 0.25 * (p.cfov || 90) / 90; p.cyaw = a0 + (out ? 1 : -1) * (ev.clientX - x0) * k; p.cpitch = Math.max(-89, Math.min(89, b0 + (ev.clientY - y0) * k)); sim3draw(pi); };
+    const up = () => { cv.style.cursor = ''; window.removeEventListener('mousemove', mv); window.removeEventListener('mouseup', up); delete p._drag; paneBody(pi); save(); };
+    window.addEventListener('mousemove', mv); window.addEventListener('mouseup', up); });
+  el.addEventListener('wheel', e => { const q = sim3(e); if (!q) return; const [pi, p] = q; e.preventDefault(); const f = e.deltaY < 0 ? 1 / 1.1 : 1.1;
+    if (p.cam === 'out') p.cdist = Math.min(6, Math.max(0.25, (p.cdist || 1) * f)); else p.cfov = Math.min(170, Math.max(15, (p.cfov || 90) * f));
+    p._drag = true; sim3draw(pi); clearTimeout(App._s3w); App._s3w = setTimeout(() => { delete p._drag; paneBody(pi); save(); }, 250); }, { passive: false });
+  el.addEventListener('dblclick', e => { const q = sim3(e); if (!q) return; const [pi, p] = q; delete p.cyaw; delete p.cpitch; delete p.cfov; delete p.cdist; save(); paneBody(pi); });
   const zfit = pi => { const p = App.panes[pi]; p.zoom = 1; delete p.yaw; delete p.pitch; save(); renderPane(pi); };
   el.addEventListener('click', e => { const z = e.target.closest('[data-p="zfit"]'); if (z) { zfit(+z.closest('.pane').dataset.i); return; } });
   el.addEventListener('dblclick', e => { const pane = e.target.closest('.pane'); if (!pane || !e.target.closest('.pb canvas')) return; const pi = +pane.dataset.i; if (App.panes[pi] && App.panes[pi].type === 'psf') zfit(pi); });
@@ -7523,11 +7695,12 @@ function setupPaneEvents(el) {
     const t = e.target, k = t.dataset.p; if (!k || !t.closest('.pane')) return; const pi = +t.closest('.pane').dataset.i, p = App.panes[pi];
     if (k === 'zoom') { p.zoom = Math.min(5, Math.max(0.5, +t.value)); save(); paneBody(pi); return; }
     if (k === 'type') { App.panes[pi] = { type: t.value }; }
-    else if (['log', 'tilt', 'chief', 'fresnel', 'upright', 'pix', 'det', 'grid', 'gdl', 'diag', 'dgx'].includes(k)) p[k] = t.checked;
+    else if (['log', 'tilt', 'chief', 'fresnel', 'upright', 'pix', 'det', 'grid', 'gdl', 'diag', 'dgx', 'arc'].includes(k)) p[k] = t.checked;
     else if (k === 'tff' || k === 'tfh') { const v = parseFloat(String(t.value).replace(',', '.')); p[k] = isFinite(v) && v > 0 ? v : null; }
     else if (k === 'mff') p.mff = t.value;
     else if (k === 'coat') p.coat = +t.value;
     else if (['stype', 'phase', 'mt'].includes(k)) p[k] = t.value;
+    else if (k === 'cam') { p.cam = t.value; delete p.cyaw; delete p.cpitch; delete p.cfov; delete p.cdist; }
     else if (['sd', 'sna', 'sw', 'sh'].includes(k)) { const v = parseFloat(String(t.value).replace(',', '.')); p[k] = isFinite(v) && v >= 0 ? v : null; }
     else if (k === 'st' || k === 'src') p[k] = t.value;
     else if (k === 'fov') { const v = parseFloat(String(t.value).replace(',', '.')); p.fov = isFinite(v) && v > 0 ? v : null; }
@@ -8047,25 +8220,30 @@ function imgToSrc(cv, name) {
 }
 function loadUserImage(file) {
   const rd = new FileReader();
-  rd.onload = () => { const im = new Image(); im.onload = () => { const sc = 256 / Math.max(im.width, im.height), cv = document.createElement('canvas'); cv.width = Math.max(1, Math.round(im.width * sc)); cv.height = Math.max(1, Math.round(im.height * sc)); cv.getContext('2d').drawImage(im, 0, 0, cv.width, cv.height); App.userImg = imgToSrc(cv, file.name); if (App.simPane != null) { App.panes[App.simPane].src = 'user'; renderPane(App.simPane); } }; im.src = rd.result; };
+  rd.onload = () => { const im = new Image(); im.onload = () => { const sc = Math.min(1, 1024 / Math.max(im.width, im.height)), cv = document.createElement('canvas'); cv.width = Math.max(1, Math.round(im.width * sc)); cv.height = Math.max(1, Math.round(im.height * sc)); cv.getContext('2d').drawImage(im, 0, 0, cv.width, cv.height); App.userImg = imgToSrc(cv, file.name); if (App.simPane != null) { App.panes[App.simPane].src = 'user'; renderPane(App.simPane); } }; im.src = rd.result; };
   rd.readAsDataURL(file);
 }
 function simKey(p, M) {
   const src = makeSource(p.src || 'mire'), size = p.res || 192, fm = p.fov || (M.par.fmax > 1e-6 ? M.par.fmax : 1);
   const dd = det(), onDet = dd.on && p.det !== false, pixD = onDet ? dd.p * 1e-3 : 0;
-  const key = toJSON(App.sys) + '|' + [p.src, size, fm, pixD].join('|') + (p.src === 'user' && App.userImg ? App.userImg.name : '');
-  return { src, size, fm, dd, onDet, pixD, key };
+  const arc = !pixD && simArc(p, M);
+  const key = toJSON(App.sys) + '|' + [p.src, size, fm, pixD, arc].join('|') + (p.src === 'user' && App.userImg ? App.userImg.name : '');
+  return { src, size, fm, dd, onDet, pixD, arc, key };
 }
 /** calcule la simulation d'image immédiatement (rapports) */
-function simSync(p, M) { const k = simKey(p, M); if (!SIM.cache.has(k.key)) SIM.cache.set(k.key, OE.imageSim(M, k.src, { size: k.size, fm: k.fm, pix: k.pixD, maxS: Math.max(256, k.size * 2) })); }
+/** surface image courbe : image calculée le long de la surface (longueur d'arc) ? Par défaut oui si la surface est fortement courbée (|c|·demi-diamètre > 0,3) */
+function simCurved(M) { const s = M.S[M.N]; return isFinite(s.r) && s.r !== 0 && !s.type?.match?.(/TOR|XY|ZERN/) ? Math.abs((s.sd || M.par.imgH || 0) / s.r) : 0; }
+function simArc(p, M) { const q = simCurved(M); return q > 0 && (p.arc ?? q > 0.3); }
+function simSync(p, M) { const k = simKey(p, M); if (!SIM.cache.has(k.key)) SIM.cache.set(k.key, OE.imageSim(M, k.src, { size: k.size, fm: k.fm, pix: k.pixD, arc: k.arc, maxS: Math.max(256, k.size * 2) })); }
 function simPane(p, M, c, w, h) {
-  const { src, size, fm, dd, onDet, pixD, key } = simKey(p, M);
+  const { src, size, fm, dd, onDet, pixD, arc, key } = simKey(p, M);
   const half = w / 2, pad = 26, box = Math.min(half - 20, h - pad - 24);
   const drawSrc = () => { c.imageSmoothingEnabled = true; c.drawImage(src.cv, 10 + (half - 20 - box) / 2, pad, box * src.w / Math.max(src.w, src.h), box * src.h / Math.max(src.w, src.h)); text(c, `Objet — ½ champ ${fmt(fm, 4)}${M.objInf ? '°' : ' mm'}`, 10, 6, { b: true }); };
-  drawSrc();
+  if (p.view !== '3d') drawSrc(); // en 3D la vue occupe toute la largeur
   const res = SIM.cache.get(key); p._key = key;
   const drawRes = (r, stale) => {
     if (!r) { text(c, 'Image impossible (champ entièrement vignetté ?)', half + 10, pad, { col: '#dc2626' }); return; }
+    if (p.view === '3d') return draw3(r, stale);
     const S = r.S, off = document.createElement('canvas'); off.width = off.height = S; const oc = off.getContext('2d'), im = oc.createImageData(S, S);
     const W2 = onDet ? dd.nx * dd.p * 5e-4 : Infinity, H2 = onDet ? dd.ny * dd.p * 5e-4 : Infinity;
     if (onDet && dd.noise && !r.noisy) { // bruit de photons + lecture + quantification
@@ -8079,21 +8257,34 @@ function simPane(p, M, c, w, h) {
       const qq = p.upright ? S * S - 1 - q : q; for (let k = 0; k < 3; k++) im.data[qq * 4 + k] = outS ? 18 : Math.max(0, Math.min(255, Math.round(chs[k][q] * 255))); im.data[qq * 4 + 3] = 255;
     }
     oc.putImageData(im, 0, 0); c.imageSmoothingEnabled = S < box; c.globalAlpha = stale ? 0.45 : 1; c.drawImage(off, half + 10, pad, box, box); c.globalAlpha = 1;
-    text(c, `${onDet ? 'Image sur le détecteur' : 'Image simulée'}${p.upright ? ' (redressée)' : ''} — ${fx(2 * r.H, 3)} mm${onDet ? (r.under ? ` · affichage ${S} px (1 point ≈ ${fx(r.pix / pixD, 1)} pixels)` : ` · ${S}×${S} pixels de ${dd.p} µm`) : ''}`, half + 10, 6, { b: true });
+    text(c, `${onDet ? 'Image sur le détecteur' : r.arc ? 'Image le long de la surface' : 'Image simulée'}${p.upright ? ' (redressée)' : ''} — ${fx(2 * r.H, 3)} mm${r.arc ? ' d\'arc' : ''}${onDet ? (r.under ? ` · affichage ${S} px (1 point ≈ ${fx(r.pix / pixD, 1)} pixels)` : ` · ${S}×${S} pixels de ${dd.p} µm`) : ''}`, half + 10, 6, { b: true });
     if (onDet) { const sc = box / (2 * r.H), W2c = Math.min(W2, r.H), H2c = Math.min(H2, r.H); c.strokeStyle = '#ea580c'; c.setLineDash([5, 3]); c.lineWidth = 1.4; c.strokeRect(half + 10 + (r.H - W2c) * sc, pad + (r.H - H2c) * sc, 2 * W2c * sc, 2 * H2c * sc); c.setLineDash([]); }
     const sl = niceStep(2 * r.H, 4), L = sl / (2 * r.H) * box; c.strokeStyle = TH.fg; c.lineWidth = 2; c.beginPath(); c.moveTo(half + 10, pad + box + 10); c.lineTo(half + 10 + L, pad + box + 10); c.stroke();
     text(c, `${tl(sl, sl)} mm · PSF ${r.K}×${r.K} px · ${r.chW.length ? 'RVB = ' + [...new Set(r.chW)].length + ' λ' : ''}`, half + 16 + L, pad + box + 4, { col: TH.mut, size: 10.5 });
   };
+  // vue 3D : l'image simulée est posée sur la surface image (OE.surfView), vue depuis le centre de courbure ou de l'extérieur
+  const draw3 = (r, stale) => {
+    const x0 = 10, y0 = pad, bw = Math.max(40, w - x0 - 10), bh = Math.max(40, h - pad - 24), d = Math.min(2, window.devicePixelRatio || 1) * (p._drag ? 0.5 : 1);
+    const W = Math.max(16, Math.round(bw * d)), Hh = Math.max(16, Math.round(bh * d)), out = p.cam === 'out';
+    const hx = (TH.bg || '').match(/^#([0-9a-f]{6})$/i), bg = hx ? [0, 2, 4].map(i => parseInt(hx[1].slice(i, i + 2), 16)) : [16, 20, 28];
+    const chs = onDet && dd.noise && r.noisy ? r.noisy : r.ch;
+    let v; try { v = OE.surfView(M, r, { mode: out ? 'out' : 'in', yaw: p.cyaw ?? (out ? 30 : 0), pitch: p.cpitch ?? (out ? 25 : 0), fov: p.cfov || 90, dist: p.cdist || 1, upright: p.upright }, W, Hh, { ch: chs, bg }); } catch (e) { console.error(e); text(c, 'Vue 3D impossible : ' + e.message, x0, pad, { col: '#dc2626' }); return; }
+    const off = document.createElement('canvas'); off.width = W; off.height = Hh; off.getContext('2d').putImageData(new ImageData(v.data, W, Hh), 0, 0);
+    c.imageSmoothingEnabled = true; c.globalAlpha = stale ? 0.45 : 1; c.drawImage(off, x0, y0, bw, bh); c.globalAlpha = 1;
+    const Rt = isFinite(v.R) ? `R = ${fmt(v.R, 4)} mm` : 'surface plane';
+    text(c, `Image sur la surface image (3D) — ${out ? 'vue extérieure' : (isFinite(v.R) ? 'depuis le centre de courbure' : 'face à la surface')}${p.upright ? ' (redressée)' : ''}`, x0, 6, { b: true, maxW: bw });
+    text(c, `${Rt} · ouverture utile Ø${fmt(2 * v.rmax, 4)} mm${out ? '' : ` · champ de vision ${Math.round(v.fov)}°`} · glisser : orienter · molette : ${out ? 'distance' : 'champ'} · double-clic : vue initiale`, x0, pad + bh + 6, { col: TH.mut, size: 10.5, maxW: bw });
+  };
   if (SIM.cache.has(key) && !(SIM.force && SIM.forceKey === key)) { drawRes(res, false); return; }
   if (p._last) drawRes(p._last, true);
   text(c, 'Calcul…', half + 14, pad + box / 2, { col: TH.mut });
-  SIM.queue.set(key, { p, src, size, fm, pix: pixD });
+  SIM.queue.set(key, { p, src, size, fm, pix: pixD, arc });
   clearTimeout(SIM.timer); SIM.timer = setTimeout(simRun, SIM.force ? 10 : 450);
 }
 function simRun() {
   const it = SIM.queue.entries().next(); if (it.done) return;
   const [key, job] = it.value; SIM.queue.delete(key); SIM.force = false; SIM.forceKey = null;
-  let r = null; try { r = OE.imageSim(App.M, job.src, { size: job.size, fm: job.fm, pix: job.pix, maxS: Math.max(256, job.size * 2) }); } catch (e) { console.error(e); }
+  let r = null; try { r = OE.imageSim(App.M, job.src, { size: job.size, fm: job.fm, pix: job.pix, arc: job.arc, maxS: Math.max(256, job.size * 2) }); } catch (e) { console.error(e); }
   SIM.cache.set(key, r); job.p._last = r; while (SIM.cache.size > 8) SIM.cache.delete(SIM.cache.keys().next().value);
   $$('#panes .pane').forEach(d => { if (App.panes[+d.dataset.i] === job.p) renderPane(+d.dataset.i); });
   if (SIM.queue.size) SIM.timer = setTimeout(simRun, 20);
