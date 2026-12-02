@@ -78,14 +78,14 @@ const elemOf = s => s.elem === 'grating' ? (OE.isMirror(s) ? 'rgrating' : 'grati
 const App = {
   sys: null, M: null, sel: 1, hist: [], hmeta: [], hi: -1, focus: null,
   panes: [{ type: 'spot' }, { type: 'wfe', fi: 0 }, { type: 'mtf' }, { type: 'psf', fi: 0 }, { type: 'rayfan' }, { type: 'footprint' }],
-  units: { ...UDEF }, grid: 4, mode: '2d', view: { auto: true, s: 1, ox: 0, oy: 0, yaw: 0.55, pitch: 0.32 }, nRays: 7, ray3: 'xy', showAsph: false, qf: { crit: 'SPOT', wl: 'central' }, asst: true, fw: {},
+  units: { ...UDEF }, grid: 4, mode: '2d', view: { auto: true, s: 1, ox: 0, oy: 0, yaw: 0.55, pitch: 0.32 }, nRays: 7, ray3: 'xy', lr: { a: 1, b: 0 }, showAsph: false, qf: { crit: 'SPOT', wl: 'central' }, asst: true, fw: {},
 };
-function save() { try { localStorage.setItem('focale.sys', toJSON(App.sys)); localStorage.setItem('focale.ui', JSON.stringify({ panes: App.panes, grid: App.grid, qf: App.qf, asst: App.asst, units: App.units, fw: App.fw, nRays: App.nRays, ray3: App.ray3, cardOrder: App.cardOrder || null, cardClosed: [...closedCards], th: document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light' })); } catch (e) { } }
+function save() { try { localStorage.setItem('focale.sys', toJSON(App.sys)); localStorage.setItem('focale.ui', JSON.stringify({ panes: App.panes, grid: App.grid, qf: App.qf, asst: App.asst, units: App.units, fw: App.fw, nRays: App.nRays, ray3: App.ray3, lr: App.lr, cardOrder: App.cardOrder || null, cardClosed: [...closedCards], th: document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light' })); } catch (e) { } }
 function load() {
   try {
     const s = localStorage.getItem('focale.sys'); if (s) App.sys = normalize(fromJSON(s));
     const u = JSON.parse(localStorage.getItem('focale.ui') || 'null');
-    if (u) { if (Array.isArray(u.panes) && u.panes.length >= 6) App.panes = u.panes; if (u.grid) App.grid = u.grid; if (u.qf) App.qf = { ...App.qf, ...u.qf }; if (u.asst === false) App.asst = false; if (u.units && typeof u.units === 'object') App.units = { ...u.units }; if (u.fw && typeof u.fw === 'object') App.fw = u.fw; if (Number.isInteger(u.nRays) && u.nRays >= 3 && u.nRays <= 100) App.nRays = u.nRays; if (RAY3.some(o => o[0] === u.ray3)) App.ray3 = u.ray3; if (Array.isArray(u.cardOrder)) App.cardOrder = u.cardOrder; if (Array.isArray(u.cardClosed)) { closedCards.clear(); for (const k of u.cardClosed) closedCards.add(k); } }
+    if (u) { if (Array.isArray(u.panes) && u.panes.length >= 6) App.panes = u.panes; if (u.grid) App.grid = u.grid; if (u.qf) App.qf = { ...App.qf, ...u.qf }; if (u.lr && typeof u.lr === 'object') App.lr = { a: +u.lr.a || 1, b: +u.lr.b || 0 }; if (u.asst === false) App.asst = false; if (u.units && typeof u.units === 'object') App.units = { ...u.units }; if (u.fw && typeof u.fw === 'object') App.fw = u.fw; if (Number.isInteger(u.nRays) && u.nRays >= 3 && u.nRays <= 100) App.nRays = u.nRays; if (RAY3.some(o => o[0] === u.ray3)) App.ray3 = u.ray3; if (Array.isArray(u.cardOrder)) App.cardOrder = u.cardOrder; if (Array.isArray(u.cardClosed)) { closedCards.clear(); for (const k of u.cardClosed) closedCards.add(k); } }
     // thème : sombre par défaut (premier lancement) ; ensuite le dernier choix de l'utilisateur
     document.documentElement.dataset.theme = u && u.th === 'light' ? '' : 'dark';
   } catch (e) { App.sys = null; }
@@ -124,7 +124,7 @@ function commit(mut, opts = {}) { mut(App.sys); pushHist(opts.label); refresh(op
 const histGo = k => { if (k < 0 || k >= App.hist.length || k === App.hi) return; App.hi = k; App.sys = fromJSON(App.hist[k]); refresh(); if (WIN.key === 'Historique') renderHist(); };
 function undo() { if (App.hi > 0) { const l = (App.hmeta[App.hi] || {}).label; histGo(App.hi - 1); toast('Annulé' + (l ? ' : ' + l : '')); } }
 function redo() { if (App.hi < App.hist.length - 1) { histGo(App.hi + 1); const l = (App.hmeta[App.hi] || {}).label; toast('Rétabli' + (l ? ' : ' + l : '')); } }
-function loadSystem(s, msg) { App.sys = normalize(s); App.sel = 1; App.view.auto = true; pushHist('Chargement : ' + (App.sys.title || 'système')); refresh(); if (msg) toast(msg); }
+function loadSystem(s, msg) { App.sys = normalize(s); App.sel = 1; App.lr = { a: 1, b: 0 }; App.view.auto = true; pushHist('Chargement : ' + (App.sys.title || 'système')); refresh(); if (msg) toast(msg); }
 /** description courte de la différence entre deux états du système */
 const HKEYS = { r: 'rayon', t: 'épaisseur', glass: 'verre', k: 'conique', sd: '½Ø', sdFixed: '½Ø fixe', comment: 'commentaire', elem: 'élément', type: 'forme', stop: 'diaphragme', tsolve: 'solve M',
   dx: 'décentrement X', dy: 'décentrement Y', dz: 'décentrement Z', tx: 'bascule α', ty: 'bascule β', tz: 'bascule γ', dmode: 'mode de décentrement', vr: 'variable R', vt: 'variable T', vk: 'variable K', vg: 'verre variable',
@@ -1010,22 +1010,33 @@ function cbar(c, x, y, w, h, vmin, vmax, cm, lbl) {
 function subgrid(n, w, h) { let best = null; for (let cols = 1; cols <= n; cols++) { const rows = Math.ceil(n / cols), s = Math.min(w / cols, h / rows); if (!best || s > best.s) best = { cols, rows, s }; } return best; }
 
 /* ---------------- Layout 2D / 3D ---------------- */
+/** surfaces affichées dans le layout : [première, dernière] (App.lr, b = 0 → image), bornées au système */
+function layRange(M) { const N = M.N, a = Math.max(1, Math.min(N, Math.round(App.lr?.a) || 1)), b = App.lr?.b ? Math.max(a, Math.min(N, Math.round(App.lr.b))) : N; return [a, b]; }
 function layoutGeom(M) {
-  if (M.geom) return M.geom;
+  const [ra, rb] = layRange(M), rk = ra + ',' + rb;
+  if (M.geom && M.geom.rk === rk) return M.geom;
   const S = M.S, N = M.N, surfs = [], G3 = (j, p) => OE.toGlobal(M.fr[j], p);
   let zmin = Infinity, zmax = -Infinity, ymin = Infinity, ymax = -Infinity, xa = 0;
   for (let j = 1; j <= N; j++) {
     const sf = M.ctxs[M.pw].s[j], sd = S[j].sd || 1, pts = [], p3 = [];
     const sz = (x, y) => { const z = OE.sag(sf, x, y); return isFinite(z) ? z : 0; };
     for (let k = 0; k <= 40; k++) { const y = -sd + 2 * sd * k / 40, g = G3(j, [0, y, sz(0, y)]); p3.push(g); pts.push([g[2], g[1]]); }
-    for (const q of p3) { zmin = Math.min(zmin, q[2]); zmax = Math.max(zmax, q[2]); ymin = Math.min(ymin, q[1]); ymax = Math.max(ymax, q[1]); xa = Math.max(xa, Math.abs(q[0])); }
+    if (j >= ra && j <= rb) for (const q of p3) { zmin = Math.min(zmin, q[2]); zmax = Math.max(zmax, q[2]); ymin = Math.min(ymin, q[1]); ymax = Math.max(ymax, q[1]); xa = Math.max(xa, Math.abs(q[0])); }
     surfs.push({ j, pts, sd, sf, e: sz(0, sd), em: sz(0, -sd), sz });
   }
-  const span = Math.max(zmax - zmin, ymax - ymin, 1e-3);
-  const fin = !M.objInf && M.t0 < 4 * span && M.t0 > 0;
-  const lead = fin ? M.t0 : 0.18 * span;
+  let span = Math.max(zmax - zmin, ymax - ymin, 1e-3);
+  // dernière surface affichée avant l'image : rayons prolongés de ext après elle (fin des rayons comprise dans le cadrage)
+  const ext = rb < N ? 0.35 * span : 0;
+  if (ext) for (const f of M.sys.fields) for (const py of [0, 1, -1]) {
+    const pts = []; OE.ray(M, M.pw, f, 0, py, { pts }); const A = pts[rb - 1], B = pts[rb]; if (!A || !B) continue;
+    const d = [B[0] - A[0], B[1] - A[1], B[2] - A[2]], n = Math.hypot(...d) || 1, E = A.map((v, i) => v + ext * d[i] / n);
+    zmin = Math.min(zmin, E[2]); zmax = Math.max(zmax, E[2]); ymin = Math.min(ymin, E[1]); ymax = Math.max(ymax, E[1]);
+  }
+  span = Math.max(zmax - zmin, ymax - ymin, 1e-3);
+  const fin = ra === 1 && !M.objInf && M.t0 < 4 * span && M.t0 > 0;
+  const lead = ra > 1 ? 0 : fin ? M.t0 : 0.18 * span;
   if (fin) zmin = Math.min(zmin, -M.t0) - (src().type === 'fiber' ? 0.14 * span : 0.02 * span); else zmin -= lead;
-  M.geom = { surfs, zmin, zmax, ymin: Math.min(ymin, -1e-3), ymax: Math.max(ymax, 1e-3), span, lead, fin, G3 };
+  M.geom = { surfs, zmin, zmax, ymin: Math.min(ymin, -1e-3), ymax: Math.max(ymax, 1e-3), span, lead, fin, G3, rk, ra, rb, ext, on: j => j >= ra && j <= rb };
   return M.geom;
 }
 /** points de la pupille relative tracés dans le layout : éventail Y (méridien), éventails X et Y (« XY fan » de Zemax),
@@ -1050,7 +1061,13 @@ function layoutRays(M, n, three) {
       if (M.objInf) { const d = OE.fieldDir(f), q = pts[0], L = G.lead + (q[2] - M.zg[1]); p0 = [q[0] - d[0] * L, q[1] - d[1] * L, q[2] - d[2] * L]; }
       else if (G.fin) p0 = [f.x || 0, f.y, -M.t0];
       else { const q = pts[0], o = [f.x || 0, f.y, -M.t0]; let d = [q[0] - o[0], q[1] - o[1], q[2] - o[2]]; const dn = Math.hypot(...d); d = d.map(v => v / dn); p0 = [q[0] - d[0] * G.lead, q[1] - d[1] * G.lead, q[2] - d[2] * G.lead]; }
-      out.push({ fi, pts: [p0, ...pts], vig: r.vig });
+      let all = [p0, ...pts]; // all[k] = surface k (0 = point de départ)
+      if (G.ra > 1 || G.rb < M.N) {
+        const end = Math.min(G.rb, all.length - 1), seg = all.slice(G.ra > 1 ? G.ra : 0, end + 1);
+        if (G.ext && end === G.rb && all[end + 1]) { const A = all[end], B = all[end + 1], d = [B[0] - A[0], B[1] - A[1], B[2] - A[2]], n = Math.hypot(...d) || 1; seg.push(A.map((v, i) => v + G.ext * d[i] / n)); }
+        if (seg.length < 2) continue; all = seg;
+      }
+      out.push({ fi, pts: all, vig: r.vig });
     }
   });
   return out;
@@ -1061,6 +1078,8 @@ function drawLayout(tgt) {
   if (!tgt) $('#legend').innerHTML = App.sys.fields.map((f, i) => `<span><span class="sw" style="background:${fcol(i)}"></span> ${M && M.ok ? fLabel(M, i) : fmt(f.y, 4)}</span>`).join('');
   $$('#laySeg button').forEach(x => x.classList.toggle('on', x.dataset.m === App.mode));
   { const r3 = $('#ray3'); if (r3) { r3.style.display = App.mode === '3d' ? '' : 'none'; if (r3.value !== App.ray3) r3.value = App.ray3; } }
+  if (M && M.N) { const [ra, rb] = layRange(M), ia = $('#lrA'), ib = $('#lrB'); // plage de surfaces affichée (champs non focalisés seulement)
+    if (ia && document.activeElement !== ia) { ia.max = M.N; ia.value = ra; } if (ib && document.activeElement !== ib) { ib.max = M.N; ib.placeholder = M.N; ib.value = rb < M.N ? rb : ''; } }
   if (!M || !M.ok) { text(c, (M && M.errors || ['Erreur']).join('  ·  '), 14, 14, { col: '#dc2626' }); return; }
   const G = layoutGeom(M);
   if (App.mode === '3d') return draw3D(c, w, h, M, G);
@@ -1074,7 +1093,7 @@ function drawLayout(tgt) {
   const S = M.S, N = M.N;
   // lentilles
   for (let j = 1; j < N; j++) {
-    if (OE.isAir(S[j].glass) || OE.isMirror(S[j])) continue;
+    if (OE.isAir(S[j].glass) || OE.isMirror(S[j]) || !G.on(j) || !G.on(j + 1)) continue;
     const a = G.surfs[j - 1], b = G.surfs[j], H = Math.max(a.sd, b.sd), P2 = (k, q) => { const g = G.G3(k, q); return [g[2], g[1]]; };
     const poly = [P2(j, [0, H, a.e]), ...a.pts.slice().reverse(), P2(j, [0, -H, a.em]), P2(j + 1, [0, -H, b.em]), ...b.pts, P2(j + 1, [0, H, b.e])];
     c.beginPath(); poly.forEach((p, k) => { const q = T(p[0], p[1]); k ? c.lineTo(q[0], q[1]) : c.moveTo(q[0], q[1]); }); c.closePath();
@@ -1087,6 +1106,7 @@ function drawLayout(tgt) {
   c.globalAlpha = 1;
   // surfaces
   for (const s of G.surfs) {
+    if (!G.on(s.j)) continue;
     const sel = s.j === App.sel, mir = OE.isMirror(S[s.j]);
     const symOnly = S[s.j].elem && S[s.j].elem !== 'grating' && s.j < N;
     c.strokeStyle = sel ? '#f59e0b' : (mir ? TH.fg : TH.lensE); c.lineWidth = sel ? 2.6 : (mir ? 2.2 : (s.j === N ? 1.6 : 1.2));
@@ -1144,7 +1164,7 @@ function draw3D(c, w, h, M, G) {
   const NA = 48, ang = Array.from({ length: NA }, (_, k) => 2 * Math.PI * k / NA);
   const elems = [];
   for (let j = 1; j < N; j++) {
-    if (OE.isAir(S[j].glass) || OE.isMirror(S[j])) continue;
+    if (OE.isAir(S[j].glass) || OE.isMirror(S[j]) || !G.on(j) || !G.on(j + 1)) continue;
     const a = G.surfs[j - 1], b = G.surfs[j], H = Math.max(a.sd, b.sd), pts = [];
     for (const s of [a, b]) { pts.push(T(sp(s, H, 0, 0))); for (const f of [0.35, 0.7, 1]) for (const t of ang) pts.push(T(sp(s, H, t, f * H))); }
     elems.push({ j, a, b, H, hull: hull(pts) });
@@ -1152,7 +1172,7 @@ function draw3D(c, w, h, M, G) {
   // 1) corps des lentilles (verre translucide), miroirs et plan image, sous les rayons
   for (const e of elems) fillPoly(e.hull, TH.lens);
   for (const s of G.surfs) {
-    const mir = OE.isMirror(S[s.j]), img = s.j === N; if (!mir && !img) continue;
+    const mir = OE.isMirror(S[s.j]), img = s.j === N; if ((!mir && !img) || !G.on(s.j)) continue;
     const Q = hull([T(sp(s, s.sd, 0, 0)), ...ang.map(t => T(sp(s, s.sd, t, s.sd))), ...ang.map(t => T(sp(s, s.sd, t, 0.6 * s.sd)))]);
     fillPoly(Q, mir ? 'rgba(148,163,184,.30)' : 'rgba(148,163,184,.10)');
   }
@@ -1171,6 +1191,7 @@ function draw3D(c, w, h, M, G) {
     c.globalAlpha = 1;
   }
   for (const s of G.surfs) {
+    if (!G.on(s.j)) continue;
     const sel = s.j === App.sel, mir = OE.isMirror(S[s.j]), sd = s.sd, stop = S[s.j].stop;
     c.strokeStyle = sel ? '#f59e0b' : mir ? TH.fg : s.j === N ? TH.mut : stop ? TH.fg : TH.lensE; c.lineWidth = sel ? 2.2 : stop ? 1.6 : 1.1;
     poly(Array.from({ length: 65 }, (_, k) => { const a = 2 * Math.PI * k / 64, x = sd * Math.cos(a), y = sd * Math.sin(a); return G3(s.j, [x, y, s.sz(x, y)]); }));
@@ -3490,6 +3511,11 @@ function init() {
   $('#gridSeg').addEventListener('click', e => { const b = e.target.closest('button'); if (b) { App.grid = +b.dataset.g; save(); buildPanes(); } });
   { const r3 = $('#ray3'); r3.innerHTML = RAY3.map(([k, l]) => `<option value="${k}">${l}</option>`).join(''); r3.value = App.ray3; r3.addEventListener('change', () => { App.ray3 = r3.value; save(); drawLayout(); }); }
   $('#laySeg').addEventListener('click', e => { const b = e.target.closest('button'); if (!b) return; App.mode = b.dataset.m; drawLayout(); });
+  for (const [id, k] of [['#lrA', 'a'], ['#lrB', 'b']]) { const el = $(id); if (!el) continue;
+    const set = () => { const v = Math.round(parseNum(el.value, false)), N = App.M?.N || 1; App.lr = { ...App.lr, [k]: el.value.trim() === '' || !isFinite(v) ? (k === 'a' ? 1 : 0) : Math.max(1, Math.min(N, v)) };
+      if (k === 'b' && App.lr.b >= N) App.lr.b = 0; if (App.lr.b && App.lr.a > App.lr.b) App.lr[k === 'a' ? 'b' : 'a'] = App.lr[k];
+      App.view.auto = true; save(); drawLayout(); };
+    el.addEventListener('change', set); el.addEventListener('keydown', e => { if (e.key === 'Enter') { set(); el.blur(); } }); }
   { const nr = $('#nRays'); nr.value = App.nRays;
     const setN = (draw) => { const v = Math.round(parseNum(nr.value, false)); if (!isFinite(v)) { nr.value = App.nRays; return; } const n = Math.max(3, Math.min(100, v)); if (String(n) !== nr.value) nr.value = n; if (n !== App.nRays) { App.nRays = n; save(); if (draw) drawLayout(); } };
     nr.addEventListener('change', () => setN(true)); nr.addEventListener('input', () => { const v = +nr.value; if (Number.isInteger(v) && v >= 3 && v <= 100) setN(true); });
